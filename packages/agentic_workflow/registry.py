@@ -204,27 +204,33 @@ class ToolRegistry:
         spec = self.get_spec(tool_name)
 
         # 1. Check required parameters
-        for param_name, expected_type in spec.required_parameters.items():
+        req_items = (
+            spec.required_parameters.items()
+            if isinstance(spec.required_parameters, dict)
+            else [(p, Any) for p in spec.required_parameters]
+        )
+        for param_name, expected_type in req_items:
             if param_name not in parameters:
                 raise ToolParameterError(
                     tool_name=tool_name,
                     message=f"Missing required parameter '{param_name}'",
                 )
-            val = parameters[param_name]
-            if not isinstance(val, expected_type):
-                raise ToolParameterError(
-                    tool_name=tool_name,
-                    message=(
-                        f"Parameter '{param_name}' expected type {expected_type.__name__}, "
-                        f"got {type(val).__name__}"
-                    ),
-                )
-            # Empty string check for strings
-            if expected_type is str and not str(val).strip():
-                raise ToolParameterError(
-                    tool_name=tool_name,
-                    message=f"Parameter '{param_name}' must not be an empty string",
-                )
+            if expected_type is not Any:
+                val = parameters[param_name]
+                if not isinstance(val, expected_type):
+                    raise ToolParameterError(
+                        tool_name=tool_name,
+                        message=(
+                            f"Parameter '{param_name}' expected type {expected_type.__name__}, "
+                            f"got {type(val).__name__}"
+                        ),
+                    )
+                # Empty string check for strings
+                if expected_type is str and not str(val).strip():
+                    raise ToolParameterError(
+                        tool_name=tool_name,
+                        message=f"Parameter '{param_name}' must not be an empty string",
+                    )
 
         # 2. Check types of optional parameters if supplied
         for param_name, val in parameters.items():

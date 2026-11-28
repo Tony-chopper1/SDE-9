@@ -1,4 +1,4 @@
-"""
+﻿"""
 Pydantic models for the Agentic Workflow & Tool Executor module.
 
 Defines safety classification enums, agent lifecycle states, permission scopes,
@@ -13,7 +13,7 @@ import uuid
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +132,9 @@ class ToolSpec(BaseModel):
     the mock executor and the tool registry.  ``registry.py`` imports this
     class directly — do **not** redefine it elsewhere.
 
+    Canonical tool contract used throughout the agentic workflow system,
+    including the mock executor and the tool registry.
+
     Attributes:
         name: Dot-namespaced tool identifier (e.g. ``"file.search"``).
         description: Human-readable summary of tool functionality.
@@ -139,18 +142,21 @@ class ToolSpec(BaseModel):
         is_idempotent: Whether repeated invocations produce identical results without side-effects.
         parameters: Loose key-value mapping of parameter names to type strings (informational).
         required_parameters: Mapping of parameter name → expected Python type used for
-            schema validation.  An empty dict means no parameters are required.
+            schema validation, or list of required parameter names.
+            An empty dict means no parameters are required.
         optional_parameters: Mapping of parameter name → expected Python type for
             parameters that may optionally be supplied.
         permission_scope: Required permission boundary to invoke this tool.
     """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     name: str
     description: str = ""
     safety_level: SafetyLevel = SafetyLevel.A
     is_idempotent: bool = True
     parameters: Dict[str, Any] = Field(default_factory=dict)
-    required_parameters: Dict[str, Any] = Field(default_factory=dict)
+    required_parameters: Union[Dict[str, Any], List[str]] = Field(default_factory=dict)
     optional_parameters: Dict[str, Any] = Field(default_factory=dict)
     permission_scope: PermissionScope = PermissionScope.READ_ONLY
 
