@@ -44,6 +44,10 @@ from packages.agentic_workflow.models import (
     WorkflowStep,
     highest_safety_level,
 )
+from packages.agentic_workflow.reasoning_bridge import (
+    ReasoningBridgeResult,
+    ReasoningWorkflowBridge,
+)
 from packages.agentic_workflow.registry import (
     PermissionDeniedError,
     ToolNotFoundError,
@@ -112,4 +116,7 @@ __all__ = [
     "MockToolExecutor",
     "ExecutionCancelledError",
     "ToolExecutionTimeoutError",
+    # Reasoning Bridge
+    "ReasoningWorkflowBridge",
+    "ReasoningBridgeResult",
 ]

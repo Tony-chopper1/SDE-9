@@ -6,6 +6,7 @@ export interface ApprovalDialogProps {
   request: ApprovalRequest | null;
   associatedPlan?: ActionPlan | null;
   isDemo?: boolean;
+  liveApprovalEnabled?: boolean;
   onApprove: (requestId: string, reason?: string) => void;
   onReject: (requestId: string, reason?: string) => void;
   onClose: () => void;
@@ -17,6 +18,7 @@ export const ApprovalDialog: React.FC<ApprovalDialogProps> = ({
   request,
   associatedPlan,
   isDemo = false,
+  liveApprovalEnabled = false,
   onApprove,
   onReject,
   onClose,
@@ -285,12 +287,22 @@ export const ApprovalDialog: React.FC<ApprovalDialogProps> = ({
             </div>
           </div>
 
-          {/* Backend Capability Limitation Note */}
+          {/* Backend Capability / Live Approval Note */}
           {!isDemo && (
             <div className="approval-limitation-note" role="note">
-              <span className="limitation-label">System Notice:</span> The backend does not currently
-              expose a live approval execution endpoint. Rejecting strictly guarantees execution will
-              halt. Approving records your authorized sign-off in the session state.
+              {liveApprovalEnabled ? (
+                <>
+                  <span className="limitation-label">Backend Policy Gate:</span> Decisions are persisted
+                  to the backend approval state, recorded in the safe audit trail, and enforced prior
+                  to any tool execution.
+                </>
+              ) : (
+                <>
+                  <span className="limitation-label">System Notice:</span> The backend does not currently
+                  expose a live approval execution endpoint. Rejecting strictly guarantees execution will
+                  halt. Approving records your authorized sign-off in the session state.
+                </>
+              )}
             </div>
           )}
 
