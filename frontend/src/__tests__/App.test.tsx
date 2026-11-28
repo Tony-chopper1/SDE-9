@@ -1450,4 +1450,137 @@ describe('App Component', () => {
     // Dialog remains closed because request was already decided
     expect(screen.queryByRole('dialog')).toBeNull();
   });
+
+  it('submits backend approval decision via API and handles EXPIRED approval.decision SSE event', async () => {
+    render(<App />);
+
+    const startBtn = screen.getByRole('button', { name: 'Start Voice Capture' });
+    fireEvent.click(startBtn);
+
+    await waitFor(() => {
+      expect(MockEventSource.instances.length).toBeGreaterThan(0);
+    });
+
+    const stream = MockEventSource.instances[0];
+
+    act(() => {
+      stream.simulateEvent('workflow.plan', {
+        event_id: 'evt-plan-backend-wire',
+        event_type: 'workflow.plan',
+        schema_version: '1.0',
+        session_id: 'test-session-uuid-1234',
+        timestamp: '2026-11-15T12:00:00Z',
+        producer: 'agentic_workflow',
+        payload: {
+          plan_id: 'plan-backend-wire',
+          session_id: 'test-session-uuid-1234',
+          goal: 'Move file safely',
+          steps: [
+            {
+              id: 's1',
+              step_number: 1,
+              description: 'Move file',
+              tool_name: 'file.move',
+              safety_level: 'C',
+              status: 'pending',
+            },
+          ],
+          current_step_index: 0,
+          overall_safety_level: 'C',
+          requires_approval: true,
+          status: 'AWAITING_APPROVAL',
+          created_at: 1731670000,
+        },
+      });
+    });
+
+    act(() => {
+      stream.simulateEvent('approval.request', {
+        event_id: 'evt-req-backend-wire',
+        event_type: 'approval.request',
+        schema_version: '1.0',
+        session_id: 'test-session-uuid-1234',
+        timestamp: '2026-11-15T12:00:01Z',
+        producer: 'approval_manager',
+        payload: {
+          request_id: 'req-backend-wire',
+          plan_id: 'plan-backend-wire',
+          safety_level: 'C',
+          action: 'Move file',
+          tool_name: 'file.move',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      expect(screen.getByText(/Backend Policy Gate:/i)).toBeTruthy();
+    });
+
+    // Simulate backend TTL expiration via SSE approval.decision event
+    act(() => {
+      stream.simulateEvent('approval.decision', {
+        event_id: 'evt-exp-backend-wire',
+        event_type: 'approval.decision',
+        schema_version: '1.0',
+        session_id: 'test-session-uuid-1234',
+        timestamp: '2026-11-15T12:05:00Z',
+        producer: 'approval_manager',
+        payload: {
+          request_id: 'req-backend-wire',
+          plan_id: 'plan-backend-wire',
+          decision: 'EXPIRED',
+          reason: 'TTL expired',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(screen.getByRole('status', { name: 'Overall plan status: EXPIRED' })).toBeTruthy();
+    });
+  });
+
+  it('calls backend /approvals/{id}/decision endpoint when approving in an active backend session', async () => {
+    render(<App />);
+
+    const startBtn = screen.getByRole('button', { name: 'Start Voice Capture' });
+    fireEvent.click(startBtn);
+
+    await waitFor(() => {
+      expect(MockEventSource.instances.length).toBeGreaterThan(0);
+    });
+
+    const stream = MockEventSource.instances[0];
+
+    act(() => {
+      stream.simulateEvent('approval.request', {
+        event_id: 'evt-req-live-post',
+        event_type: 'approval.request',
+        schema_version: '1.0',
+        session_id: 'test-session-uuid-1234',
+        timestamp: '2026-11-15T12:00:01Z',
+        producer: 'approval_manager',
+        payload: {
+          request_id: 'req-live-post',
+          plan_id: 'plan-live-post',
+          safety_level: 'C',
+          action: 'Live approve test',
+          tool_name: 'file.move',
+        },
+      });
+    });
+
+    const approveBtn = await screen.findByRole('button', { name: /Approve requested action/i });
+    act(() => {
+      fireEvent.click(approveBtn);
+    });
+
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('/approvals/req-live-post/decision'),
+        expect.objectContaining({ method: 'POST' })
+      );
+    });
+  });
 });

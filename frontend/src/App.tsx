@@ -62,10 +62,20 @@ export const AppContent: React.FC = () => {
   const [, setDecidedRequestIds] = useState<Set<string>>(new Set());
   const decidedRequestIdsRef = useRef<Set<string>>(new Set());
   const activePlanRef = useRef<ActionPlan | null>(null);
+  const backendSessionIdRef = useRef<string | null>(null);
+  const isDemoPlanRef = useRef<boolean>(false);
 
   useEffect(() => {
     activePlanRef.current = activePlan;
   }, [activePlan]);
+
+  useEffect(() => {
+    backendSessionIdRef.current = backendSessionId;
+  }, [backendSessionId]);
+
+  useEffect(() => {
+    isDemoPlanRef.current = isDemoPlan;
+  }, [isDemoPlan]);
 
   // Query backend health to retrieve actual engine name, measured round-trip latency, and mock mode
   useEffect(() => {
@@ -226,12 +236,20 @@ export const AppContent: React.FC = () => {
             if (event.event_type === 'session.status' && event.payload?.status) {
               setBackendSessionStatus(String(event.payload.status));
             } else if (event.event_type === 'workflow.plan' && event.payload) {
-              // Handle incoming workflow plan
+              // Handle incoming workflow plan or status update
               const payload = event.payload as unknown as WorkflowPlanPayload;
               const planData = payload.plan || (payload as unknown as ActionPlan);
               if (planData && planData.goal) {
                 setActivePlan(planData);
                 setIsDemoPlan(false);
+              } else if (payload.plan_id && payload.status) {
+                setActivePlan((prev) => {
+                  if (!prev || prev.plan_id !== payload.plan_id) return prev;
+                  return {
+                    ...prev,
+                    status: payload.status || prev.status,
+                  };
+                });
               }
             } else if (event.event_type === 'workflow.step' && event.payload) {
               // Handle step-level update
@@ -335,6 +353,67 @@ export const AppContent: React.FC = () => {
                   };
                 });
               }
+            } else if (event.event_type === 'approval.decision' && event.payload) {
+              const dec = event.payload as {
+                request_id?: string;
+                plan_id?: string;
+                decision?: string;
+                reason?: string;
+                decided_by?: string;
+                decided_at?: number;
+              };
+              const decReqId = dec.request_id;
+              const decisionUpper = String(dec.decision || '').toUpperCase();
+              if (decReqId) {
+                decidedRequestIdsRef.current.add(decReqId);
+                setDecidedRequestIds(new Set(decidedRequestIdsRef.current));
+              }
+              setActiveApprovalRequest((prev) => {
+                if (!prev) return prev;
+                if (decReqId && prev.request_id !== decReqId) return prev;
+                const mappedStatus =
+                  decisionUpper === 'EXPIRED'
+                    ? 'EXPIRED'
+                    : decisionUpper === 'REJECTED'
+                      ? 'REJECTED'
+                      : 'APPROVED';
+                return {
+                  ...prev,
+                  status: mappedStatus,
+                  decided_at: dec.decided_at || Date.now() / 1000,
+                  decided_by: dec.decided_by || 'operator',
+                  reason: dec.reason || prev.reason,
+                };
+              });
+              setActivePlan((prev) => {
+                if (!prev) return prev;
+                if (dec.plan_id && prev.plan_id !== dec.plan_id) return prev;
+                if (decisionUpper === 'EXPIRED') {
+                  return { ...prev, status: 'EXPIRED' };
+                }
+                if (decisionUpper === 'REJECTED') {
+                  return {
+                    ...prev,
+                    status: 'REJECTED',
+                    rejected_at: dec.decided_at || Date.now() / 1000,
+                    rejection_reason: dec.reason || 'Rejected by operator',
+                    steps: prev.steps.map((s) =>
+                      s.status === 'pending' || s.status === 'running'
+                        ? { ...s, status: 'rejected' as const }
+                        : s
+                    ),
+                  };
+                }
+                if (decisionUpper === 'APPROVED') {
+                  return {
+                    ...prev,
+                    status: prev.status === 'AWAITING_APPROVAL' ? 'APPROVED' : prev.status,
+                    approved_at: dec.decided_at || Date.now() / 1000,
+                  };
+                }
+                return prev;
+              });
+              setIsApprovalDialogOpen(false);
             }
           },
           onError: () => {
@@ -418,7 +497,6 @@ export const AppContent: React.FC = () => {
     });
 
     // Update active plan status to APPROVED
-    // Note: Do not claim live backend execution when unsupported by backend
     setActivePlan((prev) => {
       if (!prev) return prev;
       return {
@@ -429,7 +507,21 @@ export const AppContent: React.FC = () => {
     });
 
     setIsApprovalDialogOpen(false);
-  }, []);
+
+    if (backendSessionIdRef.current && !isDemoPlanRef.current) {
+      const client = new TypedVoicebotClient();
+      void client.submitApprovalDecision(requestId, 'APPROVED', reason).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.includes('HTTP 410')) {
+          setActiveApprovalRequest((prev) => (prev ? { ...prev, status: 'EXPIRED' } : prev));
+          setActivePlan((prev) => (prev ? { ...prev, status: 'EXPIRED' } : prev));
+          setErrorMessage('Approval request expired before decision was recorded.');
+        } else if (msg.includes('HTTP 409')) {
+          setErrorMessage('Approval request was already decided.');
+        }
+      });
+    }
+  }, [setErrorMessage]);
 
   const handleRejectAction = useCallback((requestId: string, reason?: string) => {
     // Prevent duplicate decisions
@@ -470,6 +562,19 @@ export const AppContent: React.FC = () => {
     });
 
     setIsApprovalDialogOpen(false);
+
+    if (backendSessionIdRef.current && !isDemoPlanRef.current) {
+      const client = new TypedVoicebotClient();
+      void client
+        .submitApprovalDecision(requestId, 'REJECTED', reason || 'Rejected by operator')
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.includes('HTTP 410')) {
+            setActiveApprovalRequest((prev) => (prev ? { ...prev, status: 'EXPIRED' } : prev));
+            setActivePlan((prev) => (prev ? { ...prev, status: 'EXPIRED' } : prev));
+          }
+        });
+    }
   }, []);
 
   const closeBackendSessionAndStream = useCallback(() => {
@@ -818,6 +923,7 @@ export const AppContent: React.FC = () => {
         request={activeApprovalRequest}
         associatedPlan={activePlan}
         isDemo={isDemoPlan}
+        liveApprovalEnabled={Boolean(backendSessionId && !isDemoPlan)}
         onApprove={handleApproveAction}
         onReject={handleRejectAction}
         onClose={() => setIsApprovalDialogOpen(false)}
