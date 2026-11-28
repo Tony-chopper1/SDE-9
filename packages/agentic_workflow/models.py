@@ -200,6 +200,8 @@ class WorkflowStep(BaseModel):
     depends_on: List[str] = Field(default_factory=list)
     timeout_seconds: Optional[float] = None
     is_idempotent: bool = True
+    # Week 3 Enhancements (D15-16)
+    idempotency_key: Optional[str] = None
 
 
 class AuditEvent(BaseModel):
@@ -223,6 +225,46 @@ class AuditEvent(BaseModel):
     timestamp: float = Field(default_factory=time.time)
     request_id: Optional[str] = None
     plan_id: Optional[str] = None
+
+
+class StepAuditEvent(BaseModel):
+    """Safe step-level audit record for progress tracking, recovery, and observability.
+
+    Contains step ID, plan ID, event type, status, and duration.
+    Explicitly contains NO sensitive arguments or tool parameters.
+    """
+
+    step_id: str
+    plan_id: str
+    tool_name: str
+    event_type: str  # STEP_STARTED, STEP_COMPLETED, STEP_FAILED, STEP_RETRIED, STEP_RESUMED
+    status: str
+    reason: Optional[str] = None
+    duration_ms: Optional[float] = None
+    idempotency_key: Optional[str] = None
+    step_index: Optional[int] = None
+    timestamp: float = Field(default_factory=time.time)
+
+
+class WorkflowCheckpoint(BaseModel):
+    """Snapshot of a workflow plan execution state for durability, recovery, and resumption.
+
+    Captures completed step IDs, outputs, idempotency mappings, and serialized plan state.
+    """
+    model_config = ConfigDict(extra="ignore")
+
+    checkpoint_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    plan_id: str
+    session_id: str
+    step_index: int = 0
+    completed_step_ids: List[str] = Field(default_factory=list)
+    step_results: Dict[str, Any] = Field(default_factory=dict)
+    plan_status: Union[PlanStatus, str] = PlanStatus.EXECUTING
+    agent_state: Union[AgentState, str] = AgentState.EXECUTING
+    idempotency_keys: Dict[str, str] = Field(default_factory=dict)
+    plan_snapshot: Dict[str, Any] = Field(default_factory=dict)
+    created_at: float = Field(default_factory=time.time)
+    metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
 class WorkflowPlan(BaseModel):
@@ -259,6 +301,8 @@ class WorkflowPlan(BaseModel):
     rejection_reason: Optional[str] = None
     execution_logs: List[str] = Field(default_factory=list)
     audit_trail: List[AuditEvent] = Field(default_factory=list)
+    # Week 3: Step-level safe execution audit trail
+    step_audit_trail: List[StepAuditEvent] = Field(default_factory=list)
 
 
 # Backward compatibility alias for Week 1 codebase
