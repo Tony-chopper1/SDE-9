@@ -1,0 +1,62 @@
+{
+  "fixture_id": "replay_normal_pipeline",
+  "description": "Normal two-step DAG (file.search followed by calc.evaluate) auto-approved at SafetyLevel A.",
+  "scenario_type": "normal",
+  "session_id": "replay-sess-001",
+  "goal": "Search Python files and compute total estimate",
+  "steps": [
+    {
+      "id": "step-search",
+      "step_number": 1,
+      "description": "Search workspace python files",
+      "tool_name": "file.search",
+      "parameters": {
+        "pattern": "*.py",
+        "directory": "/workspace",
+        "max_results": 2
+      },
+      "safety_level": "A",
+      "depends_on": [],
+      "is_idempotent": true
+    },
+    {
+      "id": "step-calc",
+      "step_number": 2,
+      "description": "Calculate estimate",
+      "tool_name": "calc.evaluate",
+      "parameters": {
+        "expression": "250 * 0.08"
+      },
+      "safety_level": "A",
+      "depends_on": ["step-search"],
+      "is_idempotent": true
+    }
+  ],
+  "approval_decision": null,
+  "simulated_failures": {},
+  "expected": {
+    "final_state": "IDLE",
+    "plan_status": "COMPLETED",
+    "real_execution_count": 2,
+    "step_statuses": {
+      "step-search": "completed",
+      "step-calc": "completed"
+    },
+    "step_outputs": {
+      "step-search": {
+        "matches": [
+          "/workspace/mock_1.py",
+          "/workspace/mock_2.py"
+        ],
+        "pattern": "*.py",
+        "directory": "/workspace",
+        "total_found": 2
+      },
+      "step-calc": {
+        "expression": "250 * 0.08",
+        "result": 20.0
+      }
+    },
+    "audit_decisions": []
+  }
+}

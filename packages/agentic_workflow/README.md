@@ -22,17 +22,35 @@ The `agentic_workflow` package provides the core orchestration layer for the SDK
 ```
 packages/agentic_workflow/
 ├── __init__.py          # Public API re-exports
-├── models.py            # WorkflowPlan, WorkflowStep, ToolSpec, ApprovalRequest, WorkflowResult
-├── state_machine.py     # AgentStateMachine FSM with safety gate & topological execution
+├── models.py            # WorkflowPlan, WorkflowStep, ToolSpec, ApprovalRequest, StepAuditEvent, WorkflowCheckpoint
+├── state_machine.py     # AgentStateMachine FSM with safety gate, checkpoints & topological execution
 ├── mock_executor.py     # MockToolExecutor (harmless mock tools: file.search, calc.evaluate)
 ├── validator.py         # DAG cycle detection & topological ordering
 ├── registry.py          # Allow-listed tool registry & permission scopes
-├── approval.py          # Approval request lifecycle, TTL expiry & safe audit trail
+├── approval.py          # Approval request lifecycle, TTL expiry, 409/410 guards & safe audit trail
+├── checkpoint.py        # CheckpointStore (InMemory / File) & WorkflowRecoveryManager
+├── reasoning_bridge.py  # ReasoningWorkflowBridge translating ReasoningResult -> WorkflowPlan
+├── policy.py            # Canonical POLICY_MATRIX & programmatic policy verifier
+├── replay.py            # WorkflowReplayRunner for deterministic JSON fixture replay
 ├── types.ts             # TypeScript interfaces mirroring all schemas
 └── tests/
-    ├── test_agentic_workflow.py        # Week 1 tests (129 tests)
-    └── test_validation_and_safety.py   # Week 2 tests
+    ├── fixtures/                       # Deterministic replay JSON fixtures (normal & failure scenarios)
+    ├── test_agentic_workflow.py        # Week 1 tests
+    ├── test_validation_and_safety.py   # Week 2 tests
+    ├── test_week3_workflow.py          # Week 3 checkpoint, idempotency, audit & approval guard tests
+    ├── test_reasoning_bridge.py        # Reasoning-to-workflow bridge tests
+    ├── test_failure_injection.py       # Week 4 adversarial & failure-injection suite
+    ├── test_policy_matrix.py           # Week 4 policy matrix enforcement tests
+    └── test_replay_fixtures.py         # Week 4 deterministic replay fixture tests
 ```
+
+---
+
+## Documentation & Release Guides
+
+- **[Workflow Operations & Recovery Runbook](../../docs/workflow-runbook.md)**: Lifecycle, 409/410 approval codes, checkpoint/resume, troubleshooting, and known limitations.
+- **[Adding a Safe Tool Guide](../../docs/adding-a-safe-tool.md)**: Checklist and implementation steps for adding new tools safely.
+- **Release Demo**: Run `.\.venv\Scripts\python scripts/demo_workflow.py` to execute both the normal path and failure-injection scenarios end-to-end.
 
 ---
 

@@ -97,9 +97,11 @@ def _safe_eval(node: ast.expr) -> float:
         The numeric result of the expression.
 
     Raises:
-        ValueError: If the expression contains an unsupported construct.
+        ValueError: If the expression contains an unsupported or unsafe construct.
     """
     if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            raise ValueError("Unsupported constant type: bool")
         if isinstance(node.value, (int, float)):
             return float(node.value)
         raise ValueError(f"Unsupported constant type: {type(node.value).__name__}")
@@ -110,6 +112,8 @@ def _safe_eval(node: ast.expr) -> float:
             raise ValueError(f"Unsupported binary operator: {op_type.__name__}")
         left = _safe_eval(node.left)
         right = _safe_eval(node.right)
+        if op_type is ast.Pow and (abs(right) > 1000 or abs(left) > 1e6):
+            raise ValueError("Exponentiation operands exceed safe bounds.")
         return _SAFE_OPERATORS[op_type](left, right)
 
     if isinstance(node, ast.UnaryOp):
@@ -612,6 +616,15 @@ class MockToolExecutor:
         directory: str = parameters.get("directory", "/")
         max_results: int = int(parameters.get("max_results", 10))
 
+        if not isinstance(pattern, str) or not isinstance(directory, str):
+            raise ValueError("file.search 'pattern' and 'directory' must be strings.")
+        if "\x00" in pattern or "\x00" in directory:
+            raise ValueError("Null bytes are not permitted in file.search parameters.")
+        if ".." in directory.replace("\\", "/").split("/") or ".." in pattern.replace("\\", "/").split("/"):
+            raise ValueError("Path traversal ('..') is not permitted in file.search parameters.")
+        if max_results < 0:
+            raise ValueError("file.search 'max_results' must be non-negative.")
+
         # Strip leading wildcard for extension extraction
         ext = pattern.lstrip("*").lstrip(".")
         ext = ext if ext else "file"
@@ -650,8 +663,10 @@ class MockToolExecutor:
         """
         expression: str = parameters.get("expression", "")
 
-        if not expression:
-            raise ValueError("calc.evaluate requires a non-empty 'expression' parameter.")
+        if not isinstance(expression, str) or not expression.strip():
+            raise ValueError("calc.evaluate requires a non-empty string 'expression' parameter.")
+        if len(expression) > 500:
+            raise ValueError("calc.evaluate 'expression' exceeds maximum allowed length (500 chars).")
 
         try:
             tree = ast.parse(expression, mode="eval")

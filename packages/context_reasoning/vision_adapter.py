@@ -12,7 +12,13 @@ import time
 from typing import Any, Dict, List, Optional
 
 from packages.context_reasoning.exceptions import VisionProcessingError
-from packages.context_reasoning.models import ScreenContext, VisionRegion, VisionResult
+from packages.context_reasoning.models import (
+    Observation,
+    ScreenContext,
+    SourceReference,
+    VisionRegion,
+    VisionResult,
+)
 
 
 class BaseVisionAdapter(abc.ABC):
