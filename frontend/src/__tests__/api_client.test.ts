@@ -550,4 +550,93 @@ describe('TypedVoicebotClient', () => {
       expect(onStatusChange).toHaveBeenCalledWith('Disconnected');
     });
   });
+
+  describe('submitApprovalDecision() and processPipeline()', () => {
+    it('submits approval decision to /approvals/{request_id}/decision', async () => {
+      const mockResp = {
+        success: true,
+        data: {
+          approval: {
+            request_id: 'req-123',
+            plan_id: 'plan-1',
+            session_id: 'sess-1',
+            safety_level: 'C',
+            status: 'APPROVED',
+          },
+          executed: true,
+        },
+        timestamp: 1730000000,
+      };
+
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => mockResp,
+      } as Response);
+
+      const res = await client.submitApprovalDecision('req-123', 'APPROVED', 'Looks good');
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        `${mockBaseUrl}/approvals/req-123/decision`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            decision: 'APPROVED',
+            reason: 'Looks good',
+            decided_by: 'operator',
+            execute_on_approve: true,
+          }),
+        }
+      );
+      expect(res.data?.approval.status).toBe('APPROVED');
+    });
+
+    it('throws clear HTTP error on duplicate (409) or expired (410) approval', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: false,
+        status: 409,
+      } as Response);
+      await expect(
+        client.submitApprovalDecision('req-dup', 'APPROVED')
+      ).rejects.toThrow('Approval decision failed with HTTP 409');
+
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: false,
+        status: 410,
+      } as Response);
+      await expect(
+        client.submitApprovalDecision('req-exp', 'APPROVED')
+      ).rejects.toThrow('Approval decision failed with HTTP 410');
+    });
+
+    it('calls /pipeline/process with session_id and options', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          data: {
+            session_id: 'sess-pipe',
+            mock_mode: true,
+            audio: {},
+            transcription: { text: 'hello', segments: [] },
+            reasoning: {},
+            workflow: { status: 'completed' },
+          },
+          timestamp: 1730000000,
+        }),
+      } as Response);
+
+      const res = await client.processPipeline({
+        session_id: 'sess-pipe',
+        phrase_index: 5,
+      });
+      expect(globalThis.fetch).toHaveBeenCalledWith(`${mockBaseUrl}/pipeline/process`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: 'sess-pipe', phrase_index: 5 }),
+      });
+      expect(res.data?.transcription.text).toBe('hello');
+    });
+  });
 });

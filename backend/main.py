@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 from backend.api.sessions import router as session_router
 from backend.api.events import router as event_router
 from backend.api.pipeline import router as pipeline_router
+from backend.api.approvals import router as approvals_router
 from backend.schemas.api_schemas import (
     StandardResponse,
     APIError,
@@ -169,6 +170,7 @@ async def http_exception_handler(
         403: "Access denied",
         404: "Resource not found",
         409: "Request conflicts with the current resource state",
+        410: "Approval request has expired",
         422: "Request validation failed",
         429: "Too many requests",
         501: "This feature is not implemented yet",
@@ -247,6 +249,7 @@ app.add_middleware(
 app.include_router(session_router)
 app.include_router(event_router)
 app.include_router(pipeline_router)
+app.include_router(approvals_router)
 
 
 def get_component_health():

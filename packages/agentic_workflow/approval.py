@@ -47,6 +47,22 @@ class ApprovalExpiredError(ApprovalError):
         super().__init__(f"Approval request '{request_id}' has expired.")
 
 
+class ApprovalAlreadyDecidedError(ApprovalError):
+    """Raised when attempting a duplicate decision on an already decided approval request."""
+
+    def __init__(self, request_id: str, current_status: Union[ApprovalStatus, str]) -> None:
+        self.request_id = request_id
+        status_val = (
+            current_status.value
+            if isinstance(current_status, ApprovalStatus)
+            else str(current_status)
+        )
+        self.current_status = status_val
+        super().__init__(
+            f"Approval request '{request_id}' has already been decided (status={status_val})."
+        )
+
+
 # ---------------------------------------------------------------------------
 # Approval Manager
 # ---------------------------------------------------------------------------
@@ -195,14 +211,14 @@ class ApprovalManager:
         Raises:
             ApprovalNotFoundError: If *request_id* is unknown.
             ApprovalExpiredError: If the request has passed its TTL.
-            ApprovalError: If the request was already rejected.
+            ApprovalAlreadyDecidedError: If the request was already approved or rejected.
         """
         req = self.get_request(request_id)
 
         if req.status == ApprovalStatus.EXPIRED:
             raise ApprovalExpiredError(request_id)
-        if req.status == ApprovalStatus.REJECTED:
-            raise ApprovalError(f"Cannot approve already-rejected request '{request_id}'.")
+        if req.status in (ApprovalStatus.APPROVED, ApprovalStatus.REJECTED):
+            raise ApprovalAlreadyDecidedError(request_id, req.status)
 
         now = time.time()
         req.status = ApprovalStatus.APPROVED
@@ -229,8 +245,20 @@ class ApprovalManager:
         reason: Optional[str] = None,
         step_id: Optional[str] = None,
     ) -> ApprovalRequest:
-        """Reject an approval request and record a safe audit event."""
+        """Reject an active pending approval request and record a safe audit event.
+
+        Raises:
+            ApprovalNotFoundError: If *request_id* is unknown.
+            ApprovalExpiredError: If the request has passed its TTL.
+            ApprovalAlreadyDecidedError: If the request was already approved or rejected.
+        """
         req = self.get_request(request_id)
+
+        if req.status == ApprovalStatus.EXPIRED:
+            raise ApprovalExpiredError(request_id)
+        if req.status in (ApprovalStatus.APPROVED, ApprovalStatus.REJECTED):
+            raise ApprovalAlreadyDecidedError(request_id, req.status)
+
         now = time.time()
         req.status = ApprovalStatus.REJECTED
         req.decided_at = now

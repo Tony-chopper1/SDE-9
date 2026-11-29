@@ -162,7 +162,7 @@ class Observation(BaseModel):
     metadata: Dict[str, Any] = Field(
         default_factory=dict, description="Arbitrary additional metadata for the observation.")
 
-class ScreenContext(BaseModel):(BaseModel):
+class ScreenContext(BaseModel):
     """
     Represents captured screen frame or visual context.
 
@@ -494,6 +494,7 @@ class VisionRegion(BaseModel):
 
 
 
+class VisionResult(BaseModel):
     """Structured output produced by an OCR/Vision processing engine."""
     model_config = ConfigDict(extra="ignore")
 

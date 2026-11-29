@@ -6,10 +6,19 @@ tool registry, approval management, safe audit trails, and resilient mock execut
 """
 
 from packages.agentic_workflow.approval import (
+    ApprovalAlreadyDecidedError,
     ApprovalError,
     ApprovalExpiredError,
     ApprovalManager,
     ApprovalNotFoundError,
+)
+from packages.agentic_workflow.checkpoint import (
+    CheckpointError,
+    CheckpointNotFoundError,
+    CheckpointStore,
+    FileCheckpointStore,
+    InMemoryCheckpointStore,
+    WorkflowRecoveryManager,
 )
 from packages.agentic_workflow.mock_executor import (
     DEFAULT_TOOL_SPECS,
@@ -26,12 +35,30 @@ from packages.agentic_workflow.models import (
     PermissionScope,
     PlanStatus,
     SafetyLevel,
+    StepAuditEvent,
     ToolResult,
     ToolSpec,
+    WorkflowCheckpoint,
     WorkflowPlan,
     WorkflowResult,
     WorkflowStep,
     highest_safety_level,
+)
+from packages.agentic_workflow.policy import (
+    POLICY_MATRIX,
+    SAFETY_LEVEL_POLICY,
+    PolicyMatrixEntry,
+    format_policy_matrix_markdown,
+    requires_human_approval,
+    verify_policy_matrix,
+)
+from packages.agentic_workflow.reasoning_bridge import (
+    ReasoningBridgeResult,
+    ReasoningWorkflowBridge,
+)
+from packages.agentic_workflow.replay import (
+    ReplayVerificationResult,
+    WorkflowReplayRunner,
 )
 from packages.agentic_workflow.registry import (
     PermissionDeniedError,
@@ -65,9 +92,18 @@ __all__ = [
     "DEFAULT_TOOL_SPECS",
     "ApprovalRequest",
     "AuditEvent",
+    "StepAuditEvent",
+    "WorkflowCheckpoint",
     "WorkflowResult",
     "ToolResult",
     "highest_safety_level",
+    # Checkpointing & Recovery
+    "CheckpointStore",
+    "InMemoryCheckpointStore",
+    "FileCheckpointStore",
+    "WorkflowRecoveryManager",
+    "CheckpointError",
+    "CheckpointNotFoundError",
     # State Machine
     "AgentStateMachine",
     "InvalidTransitionError",
@@ -85,10 +121,24 @@ __all__ = [
     # Approval Manager
     "ApprovalManager",
     "ApprovalError",
+    "ApprovalAlreadyDecidedError",
     "ApprovalNotFoundError",
     "ApprovalExpiredError",
     # Executor
     "MockToolExecutor",
     "ExecutionCancelledError",
     "ToolExecutionTimeoutError",
+    # Reasoning Bridge
+    "ReasoningWorkflowBridge",
+    "ReasoningBridgeResult",
+    # Policy Matrix
+    "POLICY_MATRIX",
+    "SAFETY_LEVEL_POLICY",
+    "PolicyMatrixEntry",
+    "requires_human_approval",
+    "verify_policy_matrix",
+    "format_policy_matrix_markdown",
+    # Deterministic Replay
+    "WorkflowReplayRunner",
+    "ReplayVerificationResult",
 ]

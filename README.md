@@ -266,6 +266,13 @@ Review the foundational specifications before implementing or modifying interfac
 - `docs/architecture.md` - Core system architecture and data flows.
 - `docs/integration-contracts.md` - Interservice JSON schemas, models, and TypeScript types.
 - `docs/development-workflow.md` - Git branching policies, PR checklist, and code quality standards.
+- `docs/workflow-runbook.md` - Workflow engine operations, recovery, policy matrix, and known limitations.
+- `docs/adding-a-safe-tool.md` - Step-by-step guide for adding a new tool safely.
+
+### Release Demo (Mock Mode)
+```bash
+python scripts/demo_workflow.py
+```
 
 ---
 

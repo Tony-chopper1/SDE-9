@@ -90,7 +90,7 @@ export type StepStatus =
 export interface AuditEvent {
   /** Identifier of the workflow step associated with the decision (if any). */
   step_id?: string;
-  /** Decision rendered ('APPROVED' | 'REJECTED' | 'EXPIRED'). */
+  /** Decision rendered ('APPROVED' | 'REJECTED' | 'EXPIRED' | 'RESUMED'). */
   decision: string;
   /** Optional human- or system-supplied rationale for the decision. */
   reason?: string;
@@ -100,6 +100,23 @@ export interface AuditEvent {
   request_id?: string;
   /** Optional plan ID. */
   plan_id?: string;
+}
+
+/**
+ * Safe step-level audit record for progress tracking, recovery, and observability.
+ * Contains no sensitive arguments or tool parameters.
+ */
+export interface StepAuditEvent {
+  step_id: string;
+  plan_id: string;
+  tool_name: string;
+  event_type: string;
+  status: string;
+  reason?: string;
+  duration_ms?: number;
+  idempotency_key?: string;
+  step_index?: number;
+  timestamp: number;
 }
 
 /**
@@ -138,6 +155,26 @@ export interface WorkflowStep {
   timeout_seconds?: number;
   /** Whether the tool action is idempotent and safe to retry on failure. */
   is_idempotent?: boolean;
+  /** Optional deterministic idempotency key for deduplication and replay protection. */
+  idempotency_key?: string;
+}
+
+/**
+  * Snapshot of a workflow execution state for durability, recovery, and resumption.
+  */
+export interface WorkflowCheckpoint {
+  checkpoint_id: string;
+  plan_id: string;
+  session_id: string;
+  step_index: number;
+  completed_step_ids: string[];
+  step_results: Record<string, unknown>;
+  plan_status: PlanStatus;
+  agent_state: AgentState;
+  idempotency_keys: Record<string, string>;
+  plan_snapshot: Record<string, unknown>;
+  created_at: number;
+  metadata?: Record<string, unknown>;
 }
 
 /**
@@ -172,6 +209,8 @@ export interface WorkflowPlan {
   execution_logs: string[];
   /** Safe audit events recorded during decision gates. */
   audit_trail?: AuditEvent[];
+  /** Step-level safe execution audit trail. */
+  step_audit_trail?: StepAuditEvent[];
 }
 
 /**
