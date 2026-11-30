@@ -37,7 +37,7 @@ jobs:
 
       - name: Run Audio & VAD test suite
         run: |
-          pytest packages/audio/tests/ -v --cov=packages.audio --cov-report=term-missing
+          pytest packages/audio/tests/ -v
 
       - name: Run Pipeline integration tests
         run: |
