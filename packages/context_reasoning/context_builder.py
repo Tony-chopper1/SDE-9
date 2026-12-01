@@ -11,11 +11,13 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from packages.context_reasoning.capture_adapter import compute_frame_digest
 from packages.context_reasoning.models import (
     ContextBuilderConfig,
     ContextItem,
     ConversationContext,
     ConversationTurn,
+    Observation,
     ReasoningRequest,
     ScreenContext,
     WindowContext,
@@ -58,6 +60,21 @@ class ContextBuilder:
             config: Optional ContextBuilderConfig specifying limits and thresholds.
         """
         self.config = config or ContextBuilderConfig()
+        self._last_screen_digest: Optional[str] = None
+        self._last_frame_filter_stats: Dict[str, int] = {
+            "stale_dropped": 0,
+            "duplicate_dropped": 0,
+            "retained": 0,
+        }
+
+    def reset_frame_history(self) -> None:
+        """Clear tracked frame digests (e.g., on consent withdrawal)."""
+        self._last_screen_digest = None
+        self._last_frame_filter_stats = {
+            "stale_dropped": 0,
+            "duplicate_dropped": 0,
+            "retained": 0,
+        }
 
     def filter_stale_items(
         self,
@@ -104,6 +121,83 @@ class ContextBuilder:
         current_time = now if now is not None else time.time()
         age = current_time - screen.timestamp
         return age > self.config.screen_stale_seconds
+
+    def is_duplicate_frame(
+        self,
+        screen: Optional[ScreenContext],
+        previous_screen: Optional[ScreenContext] = None,
+    ) -> bool:
+        """Return True if screen duplicates previous_screen (or last built screen digest)."""
+        if screen is None:
+            return False
+        digest = compute_frame_digest(screen)
+        if previous_screen is not None:
+            if screen.frame_id and previous_screen.frame_id and screen.frame_id == previous_screen.frame_id:
+                return True
+            return digest == compute_frame_digest(previous_screen)
+        return self._last_screen_digest is not None and digest == self._last_screen_digest
+
+    def filter_frames(
+        self,
+        frames: List[ScreenContext],
+        now: Optional[float] = None,
+        drop_stale: bool = True,
+        drop_duplicates: bool = True,
+    ) -> List[ScreenContext]:
+        """Drop stale and duplicate ScreenContext frames while preserving order."""
+        current_time = now if now is not None else time.time()
+        retained: List[ScreenContext] = []
+        seen_digests: Set[str] = set()
+        seen_ids: Set[str] = set()
+        stale_dropped = 0
+        duplicate_dropped = 0
+
+        for frame in frames:
+            if drop_stale and self.is_screen_stale(frame, current_time):
+                stale_dropped += 1
+                continue
+            digest = compute_frame_digest(frame)
+            is_dup_id = bool(frame.frame_id and frame.frame_id in seen_ids)
+            if drop_duplicates and (digest in seen_digests or is_dup_id):
+                duplicate_dropped += 1
+                continue
+            seen_digests.add(digest)
+            if frame.frame_id:
+                seen_ids.add(frame.frame_id)
+            retained.append(frame)
+
+        self._last_frame_filter_stats = {
+            "stale_dropped": stale_dropped,
+            "duplicate_dropped": duplicate_dropped,
+            "retained": len(retained),
+        }
+        return retained
+
+    def filter_observations(
+        self,
+        observations: List[Observation],
+        now: Optional[float] = None,
+        stale_seconds: Optional[float] = None,
+        drop_duplicates: bool = True,
+    ) -> List[Observation]:
+        """Drop stale observations and duplicate observations."""
+        current_time = now if now is not None else time.time()
+        ttl = stale_seconds if stale_seconds is not None else self.config.screen_stale_seconds
+        retained: List[Observation] = []
+        seen_keys: Set[Tuple[str, str]] = set()
+
+        for obs in observations:
+            if (current_time - obs.timestamp) > ttl:
+                continue
+            if drop_duplicates and obs.is_duplicate:
+                continue
+            norm_key = (obs.source.source_type, obs.content.strip())
+            if drop_duplicates and norm_key in seen_keys:
+                continue
+            seen_keys.add(norm_key)
+            retained.append(obs)
+
+        return retained
 
     def score_relevance(self, query: str, text: str) -> float:
         """
@@ -271,16 +365,26 @@ class ContextBuilder:
         query_tokens = approximate_tokens(effective_query)
         remaining_budget = max(32, total_budget - query_tokens)
 
-        # 2. Stale Screen Frame Filtering
+        # 2. Stale & Duplicate Screen Frame Filtering
         screen_frame = raw_context.screen_context
         screen_to_include: Optional[ScreenContext] = None
+        stale_frame_dropped = False
+        duplicate_frame_dropped = False
 
-        if screen_frame and not self.is_screen_stale(screen_frame, current_time):
-            screen_tokens = approximate_tokens(screen_frame.visible_text or "")
-            screen_allowance = int(remaining_budget * 0.35)
-            if screen_tokens <= screen_allowance:
-                screen_to_include = screen_frame
-                remaining_budget -= screen_tokens
+        if screen_frame is not None:
+            if self.is_screen_stale(screen_frame, current_time):
+                stale_frame_dropped = True
+            else:
+                digest = compute_frame_digest(screen_frame)
+                if self._last_screen_digest is not None and digest == self._last_screen_digest:
+                    duplicate_frame_dropped = True
+                else:
+                    screen_tokens = approximate_tokens(screen_frame.visible_text or "")
+                    screen_allowance = int(remaining_budget * 0.35)
+                    if screen_tokens <= screen_allowance:
+                        screen_to_include = screen_frame
+                        self._last_screen_digest = digest
+                        remaining_budget -= screen_tokens
 
         # 3. Active Window Budgeting
         active_window = raw_context.active_window
@@ -334,6 +438,8 @@ class ContextBuilder:
                 "history_turns_retained": len(selected_history),
                 "items_retained": len(selected_items),
                 "items_dropped": len(raw_context.context_items) - len(selected_items),
+                "stale_frame_dropped": stale_frame_dropped,
+                "duplicate_frame_dropped": duplicate_frame_dropped,
             },
         )
 

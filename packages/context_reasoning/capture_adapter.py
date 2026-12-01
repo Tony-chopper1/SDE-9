@@ -7,8 +7,9 @@ No real screen captures or sensitive user data are ever recorded or committed.
 """
 from __future__ import annotations
 
+import hashlib
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from packages.context_reasoning.exceptions import (
     CaptureDisabledError,
@@ -16,6 +17,22 @@ from packages.context_reasoning.exceptions import (
     SamplingRateLimitError,
 )
 from packages.context_reasoning.models import CaptureConfig, ScreenContext, WindowContext
+
+
+def compute_frame_digest(frame: ScreenContext) -> str:
+    """Compute a deterministic content digest for duplicate frame detection."""
+    hasher = hashlib.sha256()
+    hasher.update((frame.visible_text or "").encode("utf-8"))
+    hasher.update(b"\x00")
+    hasher.update(frame.image_data or b"")
+    hasher.update(f"|{frame.width}x{frame.height}|{frame.format}".encode("utf-8"))
+    if frame.active_window:
+        hasher.update(
+            f"|{frame.active_window.app_name}|{frame.active_window.window_title}|{frame.active_window.visible_snippet or ''}".encode(
+                "utf-8"
+            )
+        )
+    return hasher.hexdigest()
 
 
 class CaptureAdapter:
@@ -40,20 +57,89 @@ class CaptureAdapter:
         self.config = config or CaptureConfig(capture_enabled=False)
         self._last_capture_timestamp: float = 0.0
         self._last_frame: Optional[ScreenContext] = None
+        self._last_frame_digest: Optional[str] = None
         self._capture_count: int = 0
         self._total_bytes: int = 0
+        self._stale_frames_dropped: int = 0
+        self._duplicate_frames_dropped: int = 0
 
     def enable(self) -> None:
         """Opt in to screen frame capture."""
         self.config.capture_enabled = True
 
     def disable(self) -> None:
-        """Opt out and disable screen frame capture."""
+        """Opt out, disable screen frame capture, and clear cached frame state."""
         self.config.capture_enabled = False
+        self._last_capture_timestamp = 0.0
+        self._last_frame = None
+        self._last_frame_digest = None
+
+    def withdraw_consent(self) -> None:
+        """Revoke capture consent: stop capture and clear any cached frame state."""
+        self.disable()
+        self._capture_count = 0
+        self._total_bytes = 0
 
     def is_enabled(self) -> bool:
         """Return True if screen frame capture is currently permitted."""
         return self.config.capture_enabled
+
+    def is_frame_stale(
+        self,
+        frame: Optional[ScreenContext],
+        max_age_seconds: float = 60.0,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Return True if frame is None or older than max_age_seconds."""
+        if frame is None:
+            return True
+        current_time = now if now is not None else time.time()
+        return (current_time - frame.timestamp) > max_age_seconds
+
+    def is_duplicate_frame(
+        self,
+        frame: ScreenContext,
+        reference_frame: Optional[ScreenContext] = None,
+    ) -> bool:
+        """Return True if frame matches the reference frame (or last captured frame)."""
+        ref = reference_frame if reference_frame is not None else self._last_frame
+        if ref is None:
+            return False
+        if frame.frame_id and ref.frame_id and frame.frame_id == ref.frame_id:
+            return True
+        return compute_frame_digest(frame) == compute_frame_digest(ref)
+
+    def filter_frames(
+        self,
+        frames: List[ScreenContext],
+        max_age_seconds: float = 60.0,
+        now: Optional[float] = None,
+        drop_stale: bool = True,
+        drop_duplicates: bool = True,
+    ) -> List[ScreenContext]:
+        """Drop stale and duplicate frames from a batch while preserving order."""
+        current_time = now if now is not None else time.time()
+        retained: List[ScreenContext] = []
+        seen_digests: Set[str] = set()
+        seen_ids: Set[str] = set()
+
+        for frame in frames:
+            if drop_stale and self.is_frame_stale(frame, max_age_seconds=max_age_seconds, now=current_time):
+                self._stale_frames_dropped += 1
+                continue
+
+            digest = compute_frame_digest(frame)
+            is_dup_id = bool(frame.frame_id and frame.frame_id in seen_ids)
+            if drop_duplicates and (digest in seen_digests or is_dup_id):
+                self._duplicate_frames_dropped += 1
+                continue
+
+            seen_digests.add(digest)
+            if frame.frame_id:
+                seen_ids.add(frame.frame_id)
+            retained.append(frame)
+
+        return retained
 
     def capture_frame(
         self,
@@ -64,7 +150,8 @@ class CaptureAdapter:
         active_window: Optional[WindowContext] = None,
         force: bool = False,
         throttle_cached: bool = False,
-    ) -> ScreenContext:
+        drop_duplicate: bool = False,
+    ) -> Optional[ScreenContext]:
         """
         Capture a synthetic screen frame under enforced privacy, sampling, and size limits.
 
@@ -142,9 +229,17 @@ class CaptureAdapter:
                 f"{self.config.max_bytes} bytes."
             )
 
+        # 5.5. Optional Duplicate Frame Dropping
+        digest = compute_frame_digest(frame)
+        if drop_duplicate and self._last_frame_digest == digest:
+            self._last_capture_timestamp = now
+            self._duplicate_frames_dropped += 1
+            return None
+
         # 6. Update Telemetry
         self._last_capture_timestamp = now
         self._last_frame = frame
+        self._last_frame_digest = digest
         self._capture_count += 1
         self._total_bytes += byte_size
 
@@ -160,11 +255,16 @@ class CaptureAdapter:
             "total_captures": self._capture_count,
             "total_bytes_captured": self._total_bytes,
             "last_capture_timestamp": self._last_capture_timestamp,
+            "stale_frames_dropped": self._stale_frames_dropped,
+            "duplicate_frames_dropped": self._duplicate_frames_dropped,
         }
 
     def reset(self) -> None:
         """Reset internal metrics and state."""
         self._last_capture_timestamp = 0.0
         self._last_frame = None
+        self._last_frame_digest = None
         self._capture_count = 0
         self._total_bytes = 0
+        self._stale_frames_dropped = 0
+        self._duplicate_frames_dropped = 0

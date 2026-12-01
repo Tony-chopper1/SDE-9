@@ -40,10 +40,17 @@ from packages.context_reasoning.prompt_manager import (
     sanitize_untrusted_text,
 )
 from packages.context_reasoning.mock_reasoning import MockReasoningService
-from packages.context_reasoning.capture_adapter import CaptureAdapter
+from packages.context_reasoning.capture_adapter import CaptureAdapter, compute_frame_digest
 from packages.context_reasoning.vision_adapter import BaseVisionAdapter, MockVisionAdapter
 from packages.context_reasoning.context_builder import ContextBuilder, approximate_tokens
 from packages.context_reasoning.llm_adapter import BaseLLMClient, MockLLMClient, LLMAdapter
+from packages.context_reasoning.grounded_reasoner import GroundedReasoner
+from packages.context_reasoning.workflow_proposal import (
+    MockWorkflowEngine,
+    WorkflowProposal,
+    hand_off_to_workflow,
+    handoff_proposal_to_w4,
+)
 
 __all__ = [
     # Domain Models
@@ -62,8 +69,8 @@ __all__ = [
     "LLMResponse",
     "CaptureConfig",
     "ContextBuilderConfig",
-    "Observation",
-
+    "WorkflowProposal",
+    # Exceptions
     "ContextReasoningError",
     "CaptureDisabledError",
     "SamplingRateLimitError",
@@ -77,7 +84,9 @@ __all__ = [
     "ContextManager",
     "VersionedPromptManager",
     "MockReasoningService",
+    "GroundedReasoner",
     "CaptureAdapter",
+    "compute_frame_digest",
     "BaseVisionAdapter",
     "MockVisionAdapter",
     "ContextBuilder",
@@ -85,6 +94,9 @@ __all__ = [
     "BaseLLMClient",
     "MockLLMClient",
     "LLMAdapter",
+    "MockWorkflowEngine",
+    "hand_off_to_workflow",
+    "handoff_proposal_to_w4",
     "format_untrusted_block",
     "sanitize_untrusted_text",
 ]
