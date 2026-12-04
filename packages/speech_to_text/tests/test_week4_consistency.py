@@ -10,12 +10,13 @@ Acceptance Criteria Validated:
 
 from __future__ import annotations
 
-import time
 from typing import List
 from uuid import uuid4
 
 import pytest
 
+from backend.services.event_service import EventService
+from packages.speech_to_text.event_stream import TranscriptEventBridge
 from packages.speech_to_text.fixtures import SyntheticAudioFixtures
 from packages.speech_to_text.models import TranscriptEvent, TranscriptSegment
 from packages.speech_to_text.orchestrator import OrchestratorState, SpeechToTextOrchestrator
@@ -172,3 +173,191 @@ class TestWeek4CancellationConsistency:
         # Active interim must be cleared immediately
         assert orchestrator.reconciler.active_interim is None
         assert "private" not in orchestrator.reconciler.get_finalized_text()
+
+
+class _QuotaFailingPrimaryTranscriber:
+    """Helper stub simulating sudden 429 quota exhaustion mid-session."""
+
+    def transcribe(self, audio_data: bytes, start_time_offset: float = 0.0, **kwargs):
+        raise RuntimeError("429 ResourceExhausted: API quota exceeded")
+
+
+class TestWeek4EventBridgeAndResilienceConsistency:
+    """Validates backend event bridging, pause/resume consistency, restart, and mid-session fallback."""
+
+    @pytest.mark.asyncio
+    async def test_event_bridge_async_publish_to_backend_event_service(self):
+        """TranscriptEventBridge delivers live STT events cleanly into backend EventService."""
+        session_uuid = uuid4()
+        event_service = EventService()
+        bridge = TranscriptEventBridge(event_service=event_service)
+
+        orchestrator = SpeechToTextOrchestrator(
+            session_id=str(session_uuid),
+            on_event=bridge.published_events.append,
+        )
+        orchestrator.start()
+
+        for frame in SyntheticAudioFixtures.clean_speech_stream(num_frames=6):
+            orchestrator.push_audio(frame.data, sequence_number=frame.sequence_number)
+        orchestrator.flush()
+
+        assert len(bridge.published_events) > 0
+        for ev in list(bridge.published_events):
+            record = await bridge.async_publish_event(ev)
+            assert record is not None
+            assert record.session_id == session_uuid
+
+        stored_events = event_service.events.get(session_uuid, [])
+        assert len(stored_events) == len(bridge.published_events) // 2
+
+    def test_event_bridge_sync_callback_and_safe_error_boundaries(self):
+        """Synchronous event bridge handles exceptions in callbacks and missing publish_event safely."""
+        received = []
+
+        class SyncService:
+            def publish_event(self, session_id, data):
+                received.append((session_id, data))
+                return data
+
+        def broken_callback(event, svc):
+            raise RuntimeError("Observer failure must not crash orchestrator")
+
+        bridge = TranscriptEventBridge(
+            event_service=SyncService(),
+            on_event_published=broken_callback,
+        )
+        evt = TranscriptEvent(
+            event_type="transcript.final",
+            session_id=str(uuid4()),
+            timestamp=1.0,
+        )
+        bridge.on_transcript_event(evt)
+        assert len(bridge.published_events) == 1
+        assert len(received) == 1
+
+        # No-op cases: None service and object missing publish_event
+        empty_bridge = TranscriptEventBridge(event_service=None)
+        empty_bridge.on_transcript_event(evt)
+        assert len(empty_bridge.published_events) == 1
+
+        invalid_bridge = TranscriptEventBridge(event_service=object())
+        invalid_bridge.on_transcript_event(evt)
+        assert len(invalid_bridge.published_events) == 1
+
+    def test_multi_utterance_cycles_maintain_clean_state_and_bounds(self):
+        """Multiple consecutive utterance cycles reset accumulator and preserve session metadata."""
+        session_id = f"multi-cycle-{uuid4()}"
+        orchestrator = SpeechToTextOrchestrator(session_id=session_id)
+        orchestrator.start()
+
+        frames = list(SyntheticAudioFixtures.clean_speech_stream(num_frames=25))
+        utterances = []
+
+        for cycle in range(5):
+            batch = frames[cycle * 5 : (cycle + 1) * 5]
+            for f in batch:
+                orchestrator.push_audio(f.data, sequence_number=f.sequence_number, timestamp=0.1 * (f.sequence_number + 1))
+            utt = orchestrator.finalize_utterance()
+            utterances.append(utt)
+            assert orchestrator.accumulator.count == 0
+            assert len(orchestrator._buffered_pcm) == 0
+
+        assert len(utterances) == 5
+        assert all(u.session_id == session_id and u.is_complete for u in utterances)
+        assert all(len(u.full_text) > 0 for u in utterances)
+
+    def test_mixed_out_of_order_and_gap_frames_keep_monotonic_finals(self):
+        """Sustained session with interleaved packet reordering and loss remains ordered and duplicate-free."""
+        orchestrator = SpeechToTextOrchestrator(session_id=f"mixed-disorder-{uuid4()}")
+        orchestrator.start()
+
+        ooo_frames = SyntheticAudioFixtures.out_of_order_stream(total_frames=20)
+        gap_frames = SyntheticAudioFixtures.sequence_gap_stream()
+
+        for frame in ooo_frames + gap_frames:
+            orchestrator.push_audio(
+                frame.data,
+                sequence_number=frame.sequence_number,
+                timestamp=float(frame.sequence_number) * 0.05,
+            )
+
+        orchestrator.flush()
+        finals = orchestrator.reconciler.finalized_segments
+
+        assert orchestrator.out_of_order_chunks_count > 0
+        assert orchestrator.missing_chunks_count > 0
+        assert len(finals) > 0
+        for i in range(len(finals) - 1):
+            assert finals[i].start_time <= finals[i + 1].start_time
+
+    def test_pause_and_resume_ignores_paused_frames_without_corruption(self):
+        """Audio pushed while PAUSED is ignored and resuming completes transcription cleanly."""
+        orchestrator = SpeechToTextOrchestrator(session_id=f"pause-resume-{uuid4()}")
+        orchestrator.start()
+
+        frames = list(SyntheticAudioFixtures.clean_speech_stream(num_frames=12))
+        for f in frames[:5]:
+            orchestrator.push_audio(f.data, sequence_number=f.sequence_number)
+
+        count_before_pause = orchestrator.total_frames_processed
+        orchestrator.pause()
+        assert orchestrator.state == OrchestratorState.PAUSED
+
+        for f in frames[5:8]:
+            assert orchestrator.push_audio(f.data, sequence_number=f.sequence_number) == []
+        assert orchestrator.total_frames_processed == count_before_pause
+
+        orchestrator.resume()
+        assert orchestrator.state == OrchestratorState.RUNNING
+        for f in frames[8:]:
+            orchestrator.push_audio(f.data, sequence_number=f.sequence_number)
+
+        utterance = orchestrator.stop()
+        assert orchestrator.total_frames_processed == 9
+        assert utterance.is_complete is True
+
+    def test_restart_after_cancellation_produces_clean_fresh_utterance(self):
+        """Restarting an orchestrator after cancel() clears cancelled state and transcribes cleanly."""
+        orchestrator = SpeechToTextOrchestrator(session_id=f"restart-cancel-{uuid4()}")
+        orchestrator.start()
+
+        frames = list(SyntheticAudioFixtures.clean_speech_stream(num_frames=10))
+        for f in frames[:5]:
+            orchestrator.push_audio(f.data, sequence_number=f.sequence_number)
+        orchestrator.cancel(reason="Aborted run 1")
+        assert orchestrator.state == OrchestratorState.CANCELLED
+
+        # Restart fresh session on the same orchestrator instance
+        orchestrator.start()
+        assert orchestrator.state == OrchestratorState.RUNNING
+        assert orchestrator.events_emitted == []
+
+        for f in frames[5:]:
+            orchestrator.push_audio(f.data, sequence_number=f.sequence_number)
+        utterance = orchestrator.stop()
+
+        assert utterance.is_complete is True
+        assert len(utterance.full_text) > 0
+        assert all(ev.event_type != "transcript.cancelled" for ev in orchestrator.events_emitted)
+
+    def test_mid_session_provider_quota_fallback_consistency(self):
+        """Quota failure seamlessly triggers mock fallback without losing buffered audio."""
+        events: List[TranscriptEvent] = []
+        orchestrator = SpeechToTextOrchestrator(
+            session_id=f"fallback-consistency-{uuid4()}",
+            transcriber=_QuotaFailingPrimaryTranscriber(),
+            enable_fallback=True,
+            on_event=events.append,
+        )
+        orchestrator.start()
+
+        for f in SyntheticAudioFixtures.clean_speech_stream(num_frames=10):
+            orchestrator.push_audio(f.data, sequence_number=f.sequence_number)
+
+        utterance = orchestrator.stop()
+
+        assert orchestrator.is_fallback_active is True
+        assert any(e.event_type == "transcript.fallback" and e.is_fallback for e in events)
+        assert utterance.is_complete is True
+        assert len(utterance.full_text) > 0
