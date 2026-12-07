@@ -162,7 +162,7 @@ class Observation(BaseModel):
     metadata: Dict[str, Any] = Field(
         default_factory=dict, description="Arbitrary additional metadata for the observation.")
 
-class ScreenContext(BaseModel):(BaseModel):
+class ScreenContext(BaseModel):
     """
     Represents captured screen frame or visual context.
 
@@ -391,6 +391,10 @@ class ReasoningRequest(BaseModel):
         default=None,
         description="Optional screen context frame.",
     )
+    observations: List[Observation] = Field(
+        default_factory=list,
+        description="List of discrete observations extracted from screen frames or other sources.",
+    )
     prompt_version: str = Field(
         default="v1.0",
         description="Version identifier of prompt template to render for reasoning.",
@@ -464,6 +468,10 @@ class ReasoningResult(BaseModel):
         default_factory=list,
         description="List of source references backing the reasoning result.",
     )
+    metadata: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Arbitrary additional decision metadata.",
+    )
 
     @field_validator("intent")
     @classmethod
@@ -494,6 +502,7 @@ class VisionRegion(BaseModel):
 
 
 
+class VisionResult(BaseModel):
     """Structured output produced by an OCR/Vision processing engine."""
     model_config = ConfigDict(extra="ignore")
 
@@ -545,6 +554,7 @@ __all__ = [
     "WindowContext",
     "SourceReference",
     "ContextItem",
+    "Observation",
     "ScreenContext",
     "ConversationTurn",
     "ConversationContext",

@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import re
 import time
+from types import SimpleNamespace
 from typing import List, Optional
 
 from packages.context_reasoning.models import (
@@ -26,6 +28,18 @@ class GroundedReasoner:
 
     def __init__(self, min_match_ratio: float = 0.3) -> None:
         self.min_match_ratio = min_match_ratio
+
+    @classmethod
+    def process(cls, text: str) -> SimpleNamespace:
+        """Sanitize and redact sensitive PII/tokens (emails, bearer/API tokens) from text."""
+        masked = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "<redacted>", text or "")
+        masked = re.sub(r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", r"\1<redacted>", masked)
+        masked = re.sub(
+            r"(?i)\b(api[_-]?key|token|password|secret)\b(\s*[:=]\s*)([^\s,;]+)",
+            r"\1\2<redacted>",
+            masked,
+        )
+        return SimpleNamespace(processed_text=masked)
 
     def _relevance(self, query: str, obs: Observation) -> float:
         """Very naive relevance: fraction of query words present in observation content."""

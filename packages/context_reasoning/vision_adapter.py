@@ -12,7 +12,13 @@ import time
 from typing import Any, Dict, List, Optional
 
 from packages.context_reasoning.exceptions import VisionProcessingError
-from packages.context_reasoning.models import ScreenContext, VisionRegion, VisionResult
+from packages.context_reasoning.models import (
+    Observation,
+    ScreenContext,
+    SourceReference,
+    VisionRegion,
+    VisionResult,
+)
 
 
 class BaseVisionAdapter(abc.ABC):
@@ -102,7 +108,7 @@ class MockVisionAdapter(BaseVisionAdapter):
         for region in regions:
             obs = Observation(
                 timestamp=time.time(),
-                source=SourceReference(source_id=frame.frame_id, source_type="screen", title=region.label, is_trusted=False),
+                source=SourceReference(source_id=frame.frame_id or "unknown-frame", source_type="screen", title=region.label, is_trusted=False),
                 content=region.text_content or "",
                 metadata={"region_id": region.region_id, "label": region.label},
             )
