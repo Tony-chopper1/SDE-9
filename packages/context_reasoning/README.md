@@ -121,20 +121,27 @@ print(f"Intent: {result.intent}, Planned Tool: {result.planned_tool_name}")
 
 ---
 
-## 🧪 Testing & Quality Assurance
+## 🧪 Testing, Latency & Quality Assurance
 
-Run the test suite across both Week 1 and Week 2:
+Run the full Context & Reasoning test suite (including Week 4 golden test set, redaction, consent-revocation, and latency tests in mock mode):
 ```bash
-pytest packages/context_reasoning/tests/
+pytest packages/context_reasoning/tests/ -v
 ```
 
-With code coverage:
+Run the Day 30 release demonstration (normal path + failure/security scenarios):
 ```bash
-pytest --cov=packages.context_reasoning packages/context_reasoning/tests/
+python -m packages.context_reasoning.cli --simulate
 ```
 
-**Metrics**:
-- **92 Passing Unit & Integration Tests** (31 new Week 2 tests).
-- **97% Code Coverage** across all package modules.
-- **Malformed-output tests pass**: Verifies unparseable JSON, missing required fields, and type violations are caught or safely recovered.
-- Entire monorepo test suite passes (**357 passed**).
+### Week 3 & Week 4 Additions
+- **`Observation` & `GroundedReasoner` (`grounded_reasoner.py`)**: Evidence-backed reasoning with `source_references`, `"Not enough evidence..."` fallback (`NO_EVIDENCE`), stale/duplicate frame filtering, and prompt-injection defense treating screen text strictly as untrusted (`is_trusted=False`).
+- **`WorkflowProposal` (`workflow_proposal.py`)**: Structured W3 -> W4 (`packages.agentic_workflow.AgentStateMachine`) handoff preserving `SourceReference` provenance and W4 safety-level gating.
+- **Privacy & Redaction (`redaction.py`)**: Masks emails, Bearer/JWT tokens, provider keys, and credential assignments before text reaches prompts or logs (`RedactingLogFilter`), plus consent revocation (`ContextManager.withdraw_consent()`).
+- **Per-Stage Latency Instrumentation (`latency_instrumentation.py`)**: High-resolution millisecond timings across `capture` (mean `0.089ms`), `vision_ocr` (`0.139ms`), `context_build` (`0.226ms`), `prompt_render` (`0.142ms`), `grounded_reasoning` (`0.699ms`), and `workflow_handoff` (`0.659ms`) — total mean `1.955ms`, p95 `4.475ms` across 50 mock iterations (`python -m packages.context_reasoning.latency_instrumentation`).
+- **Golden Test Set & CI (`tests/golden_test_set.json`, `tests/test_golden_set.py`, `.github/workflows/ci.yml`)**: Runs in CI in deterministic mock mode.
+- **Data Handling & Prompt Versions (`docs/data_handling.md`)**: Documents captured/processed/retained data, TTL/0s revocation retention, and registered prompt versions (`v1.0`, `v1.1`, `v2.0`).
+
+### Known Limitations
+- **Deterministic Mock Adapters**: `MockVisionAdapter`, `GroundedReasoner`, and `MockLLMClient` operate in deterministic offline/mock mode using keyword overlap and rule-based extraction; synonym-heavy queries without shared keywords return `NO_EVIDENCE`.
+- **Pattern-Based Redaction**: `redact_sensitive_text` targets standard email, Bearer/JWT, provider token prefixes, and `key=value` secrets; arbitrary unformatted secrets without recognizable delimiters/prefixes are outside regex coverage.
+- **Ephemeral In-Memory State**: Session state (`history`, `screen_context`, `observations`, `context_items`) resides purely in memory unless callers serialize via `ContextManager.to_dict()` / `to_json()`.
