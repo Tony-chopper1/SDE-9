@@ -12,11 +12,51 @@ import time
 from typing import Any, Dict, List, Optional
 
 from packages.context_reasoning.models import VersionedPromptTemplate
+from packages.context_reasoning.redaction import get_redacting_logger, redact_sensitive_text
+
+_logger = get_redacting_logger(__name__)
 
 
 # Security delimiter constants separating trusted instructions from untrusted data
 UNTRUSTED_DELIMITER_START = "<<<UNTRUSTED_{tag}>>>"
 UNTRUSTED_DELIMITER_END = "<<<END_UNTRUSTED_{tag}>>>"
+
+PROMPT_VERSIONS: Dict[str, Dict[str, Any]] = {
+    "v1.0": {
+        "version": "v1.0",
+        "status": "active_default",
+        "purpose": "Baseline contextual Q&A and developer error/code assistance.",
+        "security_controls": [
+            "TRUSTED_SYSTEM_DIRECTIVE",
+            "UNTRUSTED_DELIMITERS",
+            "DELIMITER_BREAKOUT_ESCAPING",
+            "PII_SECRET_REDACTION",
+        ],
+    },
+    "v1.1": {
+        "version": "v1.1",
+        "status": "active",
+        "purpose": "Tool-oriented intent classification (file.search, file.move, calc.evaluate).",
+        "security_controls": [
+            "TRUSTED_SYSTEM_DIRECTIVE",
+            "UNTRUSTED_DELIMITERS",
+            "DELIMITER_BREAKOUT_ESCAPING",
+            "PII_SECRET_REDACTION",
+        ],
+    },
+    "v2.0": {
+        "version": "v2.0",
+        "status": "active",
+        "purpose": "Enterprise safety-gated agentic planning aligned with W4 Safety Levels A-D.",
+        "security_controls": [
+            "TRUSTED_SYSTEM_DIRECTIVE",
+            "UNTRUSTED_DELIMITERS",
+            "DELIMITER_BREAKOUT_ESCAPING",
+            "PII_SECRET_REDACTION",
+            "SAFETY_LEVEL_GATING",
+        ],
+    },
+}
 
 DEFAULT_V1_0_TEMPLATE = """[TRUSTED SYSTEM DIRECTIVE]
 You are an intelligent AI Voice Co-Pilot assisting a software engineer.
@@ -252,6 +292,7 @@ class VersionedPromptManager:
         history: str = "(No prior conversation)",
         window_title: str = "workspace",
         sanitize_untrusted: bool = True,
+        redact_pii: bool = True,
         **kwargs: Any,
     ) -> str:
         """
@@ -276,14 +317,26 @@ class VersionedPromptManager:
         raw_query = query or ""
         raw_history = history or "(No prior conversation)"
 
+        safe_snippet = str(raw_snippet)
+        safe_query = str(raw_query)
+        safe_history = str(raw_history)
+
+        if redact_pii:
+            safe_snippet = redact_sensitive_text(safe_snippet)
+            safe_query = redact_sensitive_text(safe_query)
+            safe_history = redact_sensitive_text(safe_history)
+
         if sanitize_untrusted:
-            safe_snippet = sanitize_untrusted_text(str(raw_snippet))
-            safe_query = sanitize_untrusted_text(str(raw_query))
-            safe_history = sanitize_untrusted_text(str(raw_history))
-        else:
-            safe_snippet = str(raw_snippet)
-            safe_query = str(raw_query)
-            safe_history = str(raw_history)
+            safe_snippet = sanitize_untrusted_text(safe_snippet)
+            safe_query = sanitize_untrusted_text(safe_query)
+            safe_history = sanitize_untrusted_text(safe_history)
+
+        _logger.debug(
+            "Rendering prompt version=%s app=%s snippet_len=%d",
+            template_obj.version,
+            app_name,
+            len(safe_snippet),
+        )
 
         # Merge standard arguments with custom kwargs
         params: Dict[str, Any] = {
@@ -306,6 +359,21 @@ class VersionedPromptManager:
     def list_versions(self) -> List[str]:
         """Return a sorted list of all registered version strings."""
         return sorted(list(self._prompts.keys()))
+
+    def get_version_record(self) -> Dict[str, Dict[str, Any]]:
+        """Return metadata record of all registered prompt versions."""
+        record: Dict[str, Dict[str, Any]] = {}
+        for ver in self.list_versions():
+            tmpl = self._prompts[ver]
+            known = PROMPT_VERSIONS.get(ver, {})
+            record[ver] = {
+                "version": tmpl.version,
+                "description": tmpl.description,
+                "variables": list(tmpl.variables),
+                "is_default": ver == self.default_version,
+                "security_controls": list(known.get("security_controls", [])),
+            }
+        return record
 
     def set_default_version(self, version: str) -> None:
         """Change the default template version."""
