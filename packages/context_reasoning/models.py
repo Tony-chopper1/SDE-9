@@ -509,6 +509,7 @@ class VisionResult(BaseModel):
     frame_id: str = Field(..., description="ID of the screen frame analyzed.")
     extracted_text: str = Field(default="", description="Consolidated textual content extracted across the frame.")
     regions: List[VisionRegion] = Field(default_factory=list, description="List of segmented visual regions.")
+    observations: List[Observation] = Field(default_factory=list, description="Structured observations derived from detected regions.")
     confidence: float = Field(default=0.95, ge=0.0, le=1.0, description="Overall OCR confidence score.")
     processing_time_ms: float = Field(default=0.0, ge=0.0, description="Elapsed processing latency in milliseconds.")
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Arbitrary additional vision metadata.")
