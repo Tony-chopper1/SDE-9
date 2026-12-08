@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import time
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Set, Tuple
 
 from packages.context_reasoning.models import (
@@ -53,6 +54,18 @@ class GroundedReasoner:
     ) -> None:
         self.min_match_ratio = min_match_ratio
         self.max_observation_age_seconds = max_observation_age_seconds
+
+    @classmethod
+    def process(cls, text: str) -> SimpleNamespace:
+        """Sanitize and redact sensitive PII/tokens (emails, bearer/API tokens) from text."""
+        masked = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "<redacted>", text or "")
+        masked = re.sub(r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", r"\1<redacted>", masked)
+        masked = re.sub(
+            r"(?i)\b(api[_-]?key|token|password|secret)\b(\s*[:=]\s*)([^\s,;]+)",
+            r"\1\2<redacted>",
+            masked,
+        )
+        return SimpleNamespace(processed_text=masked)
 
     @staticmethod
     def _tokenize(text: str) -> Set[str]:

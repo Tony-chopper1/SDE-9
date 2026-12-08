@@ -82,14 +82,60 @@ export type VADState = (typeof VADState)[keyof typeof VADState];
 export type VADStateString = VADState;
 
 // ============================================================================
-// Audio Configuration Schema
+// Stream Lifecycle & Capture States (Week 2 & Week 4)
 // ============================================================================
 
 /**
- * Configuration schema for audio capture and streaming.
- * Matches Python packages.audio.models.AudioConfig.
+ * Stream lifecycle states matching Python packages.audio.lifecycle.StreamState.
  */
-export interface AudioConfig {
+export const StreamState = {
+  IDLE: 'IDLE',
+  READY: 'IDLE',
+  RUNNING: 'RUNNING',
+  PAUSED: 'PAUSED',
+  STOPPED: 'STOPPED',
+  ERROR: 'ERROR',
+  DEVICE_LOST: 'DEVICE_LOST',
+} as const;
+
+export type StreamState = (typeof StreamState)[keyof typeof StreamState];
+
+/**
+ * UI-friendly capture state derived from StreamState.
+ * Compatible with frontend VoiceControls indicator.
+ */
+export type CaptureState = 'idle' | 'recording' | 'paused' | 'error';
+
+// ============================================================================
+// Audio Event Types (Week 3 D15-16)
+// ============================================================================
+
+/**
+ * Standardized audio event types conforming to SDK-9 integration contracts.
+ * Matches Python packages.audio.events.AudioEventType.
+ */
+export const AudioEventType = {
+  SPEECH_START: 'audio.vad.speech_start',
+  SPEECH_END: 'audio.vad.speech_end',
+  AUDIO_CHUNK: 'audio.chunk',
+  STREAM_START: 'audio.stream.start',
+  STREAM_STOP: 'audio.stream.stop',
+  DEVICE_LOST: 'audio.device.lost',
+  DEVICE_RECOVERED: 'audio.device.recovered',
+  STREAM_CANCELLED: 'audio.stream.cancelled',
+} as const;
+
+export type AudioEventType = (typeof AudioEventType)[keyof typeof AudioEventType];
+
+// ============================================================================
+// Audio Format & Configuration Schemas
+// ============================================================================
+
+/**
+ * Format specification schema for audio capture and streaming.
+ * Matches Python packages.audio.models.AudioFormat.
+ */
+export interface AudioFormat {
   /** Sampling frequency in Hz (default: 16000). Supported: 8000..48000 */
   sample_rate: number;
 
@@ -101,7 +147,14 @@ export interface AudioConfig {
 
   /** Audio encoding format (default: 's16le' - signed 16-bit little-endian PCM) */
   format: string;
+}
 
+/**
+ * Configuration schema for audio capture and streaming.
+ * Extends AudioFormat with discrete frame duration settings.
+ * Matches Python packages.audio.models.AudioConfig.
+ */
+export interface AudioConfig extends AudioFormat {
   /**
    * Discrete frame duration in milliseconds.
    * - 30ms (default): Approved team baseline (960 bytes at 16kHz mono).
@@ -111,7 +164,7 @@ export interface AudioConfig {
 }
 
 // ============================================================================
-// Audio Frame Schema
+// Audio Frame & Chunk Schemas
 // ============================================================================
 
 /**
@@ -167,6 +220,18 @@ export interface AudioFrame {
 
   /** ISO 8601 UTC wall-clock timestamp string for logging/auditability. */
   timestamp_utc?: string;
+}
+
+/**
+ * Discrete audio chunk produced by the audio module.
+ * Extends AudioFrame, providing chunk-specific aliases.
+ * Matches Python packages.audio.models.AudioChunk.
+ */
+export interface AudioChunk extends AudioFrame {
+  /** Identifier for this audio chunk (alias for frame_id). */
+  chunk_id?: string;
+  /** Monotonic chunk index (alias for frame_index). */
+  chunk_index?: number;
 }
 
 // ============================================================================
