@@ -64,6 +64,50 @@ export interface ContextSubmissionData {
   relevant_context?: string;
 }
 
+export interface ApprovalDecisionSubmitPayload {
+  decision: 'APPROVED' | 'REJECTED';
+  reason?: string;
+  decided_by?: string;
+  execute_on_approve?: boolean;
+}
+
+export interface ApprovalDecisionResponseData {
+  approval: {
+    request_id: string;
+    plan_id: string;
+    session_id: string;
+    safety_level: string;
+    status: string;
+    decided_at?: number;
+    decided_by?: string;
+    reason?: string;
+  };
+  workflow?: Record<string, unknown> | null;
+  executed?: boolean;
+  events_published?: number;
+}
+
+export interface PipelineProcessPayload {
+  session_id: string;
+  audio_base64?: string;
+  phrase_index?: number;
+  transcript_override?: string;
+  approval_ttl_seconds?: number;
+}
+
+export interface PipelineProcessResponseData {
+  session_id: string;
+  correlation_id?: string | null;
+  mock_mode: boolean;
+  audio: Record<string, unknown>;
+  transcription: {
+    text: string;
+    segments: TranscriptSegment[];
+  };
+  reasoning: Record<string, unknown>;
+  workflow: Record<string, unknown>;
+}
+
 /**
  * Standard inter-module event envelope as defined in backend schemas and integration contracts.
  */
@@ -176,6 +220,43 @@ export class TypedVoicebotClient {
       },
       timestamp: Date.now(),
     };
+  }
+
+  public async submitApprovalDecision(
+    requestId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    reason?: string,
+    decidedBy: string = 'operator'
+  ): Promise<StandardResponse<ApprovalDecisionResponseData>> {
+    const body: ApprovalDecisionSubmitPayload = {
+      decision,
+      reason,
+      decided_by: decidedBy,
+      execute_on_approve: decision === 'APPROVED',
+    };
+    const res = await fetch(`${this.baseUrl}/approvals/${encodeURIComponent(requestId)}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw new Error(`Approval decision failed with HTTP ${res.status}`);
+    }
+    return (await res.json()) as StandardResponse<ApprovalDecisionResponseData>;
+  }
+
+  public async processPipeline(
+    payload: PipelineProcessPayload
+  ): Promise<StandardResponse<PipelineProcessResponseData>> {
+    const res = await fetch(`${this.baseUrl}/pipeline/process`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      throw new Error(`Pipeline processing failed with HTTP ${res.status}`);
+    }
+    return (await res.json()) as StandardResponse<PipelineProcessResponseData>;
   }
 
   public getEventStreamUrl(sessionId: string): string {
