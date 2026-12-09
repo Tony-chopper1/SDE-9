@@ -44,9 +44,21 @@ from packages.agentic_workflow.models import (
     WorkflowStep,
     highest_safety_level,
 )
+from packages.agentic_workflow.policy import (
+    POLICY_MATRIX,
+    SAFETY_LEVEL_POLICY,
+    PolicyMatrixEntry,
+    format_policy_matrix_markdown,
+    requires_human_approval,
+    verify_policy_matrix,
+)
 from packages.agentic_workflow.reasoning_bridge import (
     ReasoningBridgeResult,
     ReasoningWorkflowBridge,
+)
+from packages.agentic_workflow.replay import (
+    ReplayVerificationResult,
+    WorkflowReplayRunner,
 )
 from packages.agentic_workflow.registry import (
     PermissionDeniedError,
@@ -119,4 +131,14 @@ __all__ = [
     # Reasoning Bridge
     "ReasoningWorkflowBridge",
     "ReasoningBridgeResult",
+    # Policy Matrix
+    "POLICY_MATRIX",
+    "SAFETY_LEVEL_POLICY",
+    "PolicyMatrixEntry",
+    "requires_human_approval",
+    "verify_policy_matrix",
+    "format_policy_matrix_markdown",
+    # Deterministic Replay
+    "WorkflowReplayRunner",
+    "ReplayVerificationResult",
 ]

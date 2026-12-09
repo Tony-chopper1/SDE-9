@@ -1,0 +1,38 @@
+{
+  "fixture_id": "replay_rejected_approval",
+  "description": "SafetyLevel C sensitive action gated and rejected; zero tools executed.",
+  "scenario_type": "rejected_approval",
+  "session_id": "replay-sess-002",
+  "goal": "Move sensitive configuration file",
+  "steps": [
+    {
+      "id": "step-move",
+      "step_number": 1,
+      "description": "Move config file",
+      "tool_name": "file.move",
+      "parameters": {
+        "source": "/workspace/config.yaml",
+        "destination": "/workspace/archive/config.yaml"
+      },
+      "safety_level": "C",
+      "depends_on": [],
+      "is_idempotent": false
+    }
+  ],
+  "approval_decision": {
+    "action": "reject",
+    "decided_by": "security-reviewer",
+    "reason": "Blocked by release gate policy"
+  },
+  "simulated_failures": {},
+  "expected": {
+    "final_state": "IDLE",
+    "plan_status": "REJECTED",
+    "real_execution_count": 0,
+    "step_statuses": {
+      "step-move": "rejected"
+    },
+    "step_outputs": {},
+    "audit_decisions": ["REJECTED"]
+  }
+}
