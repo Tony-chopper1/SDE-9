@@ -391,6 +391,10 @@ class ReasoningRequest(BaseModel):
         default=None,
         description="Optional screen context frame.",
     )
+    observations: List[Observation] = Field(
+        default_factory=list,
+        description="List of discrete observations extracted from screen frames or other sources.",
+    )
     prompt_version: str = Field(
         default="v1.0",
         description="Version identifier of prompt template to render for reasoning.",
@@ -464,6 +468,10 @@ class ReasoningResult(BaseModel):
         default_factory=list,
         description="List of source references backing the reasoning result.",
     )
+    metadata: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Arbitrary additional decision metadata.",
+    )
 
     @field_validator("intent")
     @classmethod
@@ -501,6 +509,7 @@ class VisionResult(BaseModel):
     frame_id: str = Field(..., description="ID of the screen frame analyzed.")
     extracted_text: str = Field(default="", description="Consolidated textual content extracted across the frame.")
     regions: List[VisionRegion] = Field(default_factory=list, description="List of segmented visual regions.")
+    observations: List[Observation] = Field(default_factory=list, description="Structured observations derived from detected regions.")
     confidence: float = Field(default=0.95, ge=0.0, le=1.0, description="Overall OCR confidence score.")
     processing_time_ms: float = Field(default=0.0, ge=0.0, description="Elapsed processing latency in milliseconds.")
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Arbitrary additional vision metadata.")
@@ -546,6 +555,7 @@ __all__ = [
     "WindowContext",
     "SourceReference",
     "ContextItem",
+    "Observation",
     "ScreenContext",
     "ConversationTurn",
     "ConversationContext",

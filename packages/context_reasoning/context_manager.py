@@ -14,6 +14,7 @@ from packages.context_reasoning.models import (
     ContextItem,
     ConversationContext,
     ConversationTurn,
+    Observation,
     ScreenContext,
     WindowContext,
 )
@@ -38,6 +39,7 @@ class ContextManager:
         max_turns: int = 100,
         default_window: Optional[WindowContext] = None,
         capture_enabled: bool = False,
+        capture_adapter: Optional[Any] = None,
     ) -> None:
         """
         Initialize ContextManager for a given session.
@@ -47,6 +49,7 @@ class ContextManager:
             max_turns: Maximum number of conversation turns to retain in memory.
             default_window: Optional custom initial window context.
             capture_enabled: Whether screen context capture is enabled (defaults to False).
+            capture_adapter: Optional CaptureAdapter instance synchronized with consent state.
         """
         if not session_id or not session_id.strip():
             raise ValueError("session_id must be a non-empty string.")
@@ -54,6 +57,8 @@ class ContextManager:
         self.session_id: str = session_id.strip()
         self.max_turns: int = max(1, max_turns)
         self.capture_enabled: bool = capture_enabled
+        self._capture_adapter: Optional[Any] = capture_adapter
+        self._observations: List[Observation] = []
         self._context: ConversationContext = ConversationContext(
             session_id=self.session_id,
             active_window=default_window or WindowContext(),
@@ -68,27 +73,73 @@ class ContextManager:
         """
         Enable or disable screen context capture (privacy opt-in toggle).
 
+        When disabled, stops capture and clears stored context via withdraw_consent().
+
         Args:
-            enabled: True to permit screen capture; False to disable.
+            enabled: True to permit screen capture; False to disable and clear context.
         """
-        self.capture_enabled = bool(enabled)
+        if not bool(enabled):
+            self.withdraw_consent()
+            return
+        self.capture_enabled = True
+        if self._capture_adapter is not None and hasattr(self._capture_adapter, "enable"):
+            self._capture_adapter.enable()
         if self._context.screen_context:
-            self._context.screen_context.capture_enabled = self.capture_enabled
+            self._context.screen_context.capture_enabled = True
+
+    def withdraw_consent(self) -> None:
+        """
+        Withdraw capture consent: stop new capture and clear all stored context.
+        """
+        self.capture_enabled = False
+        if self._capture_adapter is not None and hasattr(self._capture_adapter, "withdraw_consent"):
+            self._capture_adapter.withdraw_consent()
+        self.reset()
+
+    revoke_consent = withdraw_consent
+
+    def add_observation(self, observation: Observation) -> Observation:
+        """Store an extracted observation for the current session (requires active consent for screen sources)."""
+        if observation.source.source_type == "screen" and not self.capture_enabled:
+            raise PermissionError(
+                "Screen capture consent is withdrawn/disabled; cannot store screen observation."
+            )
+        self._observations.append(observation)
+        self._context.timestamp = time.time()
+        return observation
+
+    def get_observations(self) -> List[Observation]:
+        """Return stored session observations."""
+        return list(self._observations)
+
+    def clear_observations(self) -> None:
+        """Clear stored session observations."""
+        self._observations.clear()
 
     def is_capture_enabled(self) -> bool:
         """Check whether screen context capture is currently permitted."""
         return self.capture_enabled
 
-    def update_screen_context(self, screen_context: ScreenContext) -> ScreenContext:
+    def update_screen_context(
+        self, screen_context: ScreenContext, force: bool = False
+    ) -> ScreenContext:
         """
         Update the current screen context frame.
 
         Args:
             screen_context: ScreenContext instance to record.
+            force: Internal/test override matching capture_synthetic_frame(force=True).
 
         Returns:
             Recorded ScreenContext snapshot.
+
+        Raises:
+            PermissionError: If screen capture consent is disabled and force is False.
         """
+        if not self.capture_enabled and not force:
+            raise PermissionError(
+                "Screen capture is disabled or consent was withdrawn; cannot store screen context."
+            )
         self._context.screen_context = screen_context
         self._context.timestamp = time.time()
         return screen_context
@@ -134,7 +185,7 @@ class ContextManager:
             visible_text=visible_text or self._context.active_window.visible_snippet,
             active_window=self._context.active_window,
         )
-        self.update_screen_context(frame)
+        self.update_screen_context(frame, force=force)
         return frame
 
     def add_context_item(self, item: ContextItem) -> ContextItem:
@@ -264,11 +315,12 @@ class ContextManager:
         self._context.timestamp = time.time()
 
     def reset(self) -> None:
-        """Reset conversation history, query, screen context, and context items while retaining session ID."""
+        """Reset conversation history, query, screen context, observations, and context items while retaining session ID."""
         self._context.history.clear()
         self._context.user_query = ""
         self._context.screen_context = None
         self._context.context_items.clear()
+        self._observations.clear()
         self._context.active_window = WindowContext()
         self._context.timestamp = time.time()
 

@@ -103,23 +103,28 @@ class MockVisionAdapter(BaseVisionAdapter):
         text = self.extract_text(frame)
         elapsed_ms = (time.perf_counter() - start) * 1000.0 + self.simulated_latency_ms
 
-        # Build observations from regions
-        observations = []
+        # Build observations from regions (screen text is strictly untrusted)
+        source_frame_id = frame.frame_id or "unknown-frame"
+        observations: List[Observation] = []
         for region in regions:
             obs = Observation(
-                timestamp=time.time(),
-                source=SourceReference(source_id=frame.frame_id, source_type="screen", title=region.label, is_trusted=False),
+                timestamp=frame.timestamp,
+                source=SourceReference(
+                    source_id=source_frame_id,
+                    source_type="screen",
+                    title=region.label,
+                    is_trusted=False,
+                ),
                 content=region.text_content or "",
                 metadata={"region_id": region.region_id, "label": region.label},
             )
             observations.append(obs)
 
-        # Attach observations to the VisionResult via metadata (optional) or return separately.
-        # Here we embed them in metadata for downstream processing.
         return VisionResult(
-            frame_id=frame.frame_id or "unknown-frame",
+            frame_id=source_frame_id,
             extracted_text=text,
             regions=regions,
+            observations=observations,
             confidence=self.default_confidence,
             processing_time_ms=round(elapsed_ms, 2),
             metadata={

@@ -22,6 +22,9 @@ from packages.context_reasoning.exceptions import (
     MalformedOutputError,
 )
 from packages.context_reasoning.models import LLMResponse, ReasoningResult
+from packages.context_reasoning.redaction import get_redacting_logger, redact_sensitive_text
+
+_logger = get_redacting_logger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -213,11 +216,13 @@ class LLMAdapter:
         start_time = time.perf_counter()
         target_schema = schema or ReasoningResult
         last_error: Optional[Exception] = None
+        safe_prompt = redact_sensitive_text(prompt)
+        _logger.debug("Invoking LLM adapter target_schema=%s prompt_len=%d", target_schema.__name__, len(safe_prompt))
 
         for attempt in range(self.max_retries + 1):
             try:
                 # 1. Execute LLM Call with Timeout
-                raw_text = self.client.complete(prompt, timeout=self.timeout_seconds)
+                raw_text = self.client.complete(safe_prompt, timeout=self.timeout_seconds)
 
                 # 2. Parse JSON
                 try:
