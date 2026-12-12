@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "description": "SDK-9 Voicebot Frontend Application",
+  "homepage": "https://github.com/Tony-chopper1/SDE-9",
   "author": "SDK-9 AcademiaAI Team",
   "main": "dist-desktop/main.js",
   "scripts": {
@@ -96,6 +97,8 @@
           "target": "deb"
         }
       ],
+      "executableName": "emerald-vortex",
+      "maintainer": "SDK-9 AcademiaAI Team <dev@academiaai.local>",
       "icon": "build/icon.png",
       "category": "Utility;Development",
       "desktop": {
@@ -105,6 +108,9 @@
           "StartupNotify": "true"
         }
       }
+    },
+    "deb": {
+      "packageName": "emerald-vortex"
     }
   },
   "dependencies": {
