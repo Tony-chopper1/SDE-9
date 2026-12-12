@@ -476,12 +476,78 @@ Week 4 (Days 22–24) introduces reproducible, non-intrusive performance and mem
 
 ### CLI Profiling Command
 ```bash
-# Run 100 frames with high-resolution latency and heap memory profiling
-python packages/audio/cli.py --iterations 100 --profile
+# Run 200 frames with 30ms frames and high-resolution latency and heap memory profiling
+python packages/audio/cli.py --iterations 200 --profile
 
-# Run 500 frames with 20ms frames and energy VAD
-python packages/audio/cli.py --iterations 500 --frame-ms 20 --vad-engine energy --profile
+# Run 200 frames with 20ms frames and energy VAD
+python packages/audio/cli.py --iterations 200 --frame-ms 20 --profile
+
+# Run 5,000-frame long-session stress profiling (100 seconds of audio)
+pytest packages/audio/tests/test_cli_stress.py -k test_long_session_5000_frames -v
 ```
+
+### Measured Week 4 Benchmark Results
+
+The following benchmark metrics are reproducibly generated on standard CPU environments using deterministic mock audio:
+
+#### 1. Standard 30ms Frame Pipeline (Team Default — 200 Iterations / 6.0s Audio)
+**Reproduction Command**: `python packages/audio/cli.py --iterations 200 --profile`
+
+```
+============================================================================
+  SDK-9 Audio & VAD Profiling Report (Week 4 Days 22-24)
+============================================================================
+  Frames Processed    : 200 frames (6000 ms synthetic audio)
+  Wall-Clock Duration : 0.2469 s
+  Real-Time Speedup   : 24.3x real-time
+----------------------------------------------------------------------------
+  Operation Latency (ms):
+  Metric                 Min (ms)   Mean (ms)  p50 (ms)   p95 (ms)   Max (ms)
+  ----------------------------------------------------------------------------
+  VAD Evaluation       :   0.0190     0.1342    0.1034     0.3155     1.2674
+  Pipeline Processing  :   0.0000     0.0000    0.0000     0.0000     0.0000
+----------------------------------------------------------------------------
+  Memory Footprint (tracemalloc):
+  Baseline Heap       :       0.00 KiB
+  Current Heap        :      23.57 KiB
+  Peak Heap           :      56.84 KiB
+  Net Heap Delta      :      23.57 KiB
+============================================================================
+```
+
+#### 2. Provisional 20ms Frame Pipeline (STT Contract — 200 Iterations / 4.0s Audio)
+**Reproduction Command**: `python packages/audio/cli.py --iterations 200 --frame-ms 20 --profile`
+
+```
+============================================================================
+  SDK-9 Audio & VAD Profiling Report (Week 4 Days 22-24)
+============================================================================
+  Frames Processed    : 200 frames (4000 ms synthetic audio)
+  Wall-Clock Duration : 0.1567 s
+  Real-Time Speedup   : 25.5x real-time
+----------------------------------------------------------------------------
+  Operation Latency (ms):
+  Metric                 Min (ms)   Mean (ms)  p50 (ms)   p95 (ms)   Max (ms)
+  ----------------------------------------------------------------------------
+  VAD Evaluation       :   0.0184     0.0855    0.1071     0.1676     0.7972
+  Pipeline Processing  :   0.0000     0.0000    0.0000     0.0000     0.0000
+----------------------------------------------------------------------------
+  Memory Footprint (tracemalloc):
+  Baseline Heap       :       0.00 KiB
+  Current Heap        :      24.70 KiB
+  Peak Heap           :      50.25 KiB
+  Net Heap Delta      :      24.70 KiB
+============================================================================
+```
+
+#### 3. Long-Session Stability & Bounded Memory (5,000 Iterations / 100.0s Audio)
+**Reproduction Command**: `pytest packages/audio/tests/test_cli_stress.py -k test_long_session_5000_frames -v`
+
+- **Audio Duration Processed**: 100 seconds (5,000 frames at 20ms).
+- **Sequence Integrity**: 100% strictly monotonic ($0 \dots 4999$), zero dropped frames.
+- **Queue Depth Boundedness**: Maximum observed buffer depth $\le 50$ frames ($1.0\,\text{s}$).
+- **Steady-State Net Heap Growth**: **328.09 KiB** (verified bounded $< 500.0\,\text{KiB}$).
+- **Throughput**: $> 25\times$ faster than real-time execution.
 
 ### Programmatic Profiling API
 ```python
@@ -531,19 +597,31 @@ pytest packages/audio/tests/
 pytest packages/audio/tests/ --cov=packages.audio --cov-report=term-missing
 ```
 
-### Test Suite Structure (177 Tests Total)
+### Test Suite Structure (186 Tests Total)
 1. **Week 1 Baseline Tests** (32 tests):
    - `test_schemas.py`, `test_mock_mic.py`, `test_vad.py`, `test_cli.py`, `test_audio.py`.
-2. **Week 2 Device, Lifecycle & Buffer Tests** (48 tests):
-   - `test_device.py` (14 tests), `test_lifecycle.py` (12 tests), `test_vad_enhancements.py` (4 tests), `test_buffer.py` (13 tests), `test_robustness.py` (7 tests).
-3. **Week 3 Speech Events, Recovery & STT Bridge Tests** (50 tests):
-   - `test_events.py` (12 tests), `test_device_recovery.py` (22 tests), `test_stt_bridge.py` (16 tests).
-4. **Week 4 Profiling, Privacy & Parity Tests** (47 tests):
+2. **Week 2 Device, Lifecycle & Buffer Tests** (52 tests):
+   - `test_device.py` (14 tests), `test_lifecycle.py` (12 tests), `test_vad_enhancements.py` (4 tests), `test_buffer.py` (17 tests), `test_robustness.py` (7 tests).
+3. **Week 3 Speech Events, Recovery & STT Bridge Tests** (53 tests):
+   - `test_events.py` (12 tests), `test_device_recovery.py` (25 tests), `test_stt_bridge.py` (16 tests).
+4. **Week 4 Profiling, Privacy, Stress & Parity Tests** (49 tests):
    - `test_profiling.py` (6 tests): Latency statistics math, memory stats conversion, reproducible pipeline profiling, non-intrusive behavior check, CLI `--profile` flag.
    - `test_privacy.py` (4 tests): Mock mic streaming zero-disk-write spy, pipeline + STT bridge zero-disk-write spy, bounded buffer drop zero-disk-write spy, in-memory model serialization.
-   - `test_cli_stress.py` (7 tests): Multi-frame load tests (100 and 1,000 frames), rapid start/stop cycles.
+   - `test_cli_stress.py` (9 tests): Multi-frame load tests (100 and 1,000 frames), prolonged 5,000-frame streaming stability, 25-cycle lifecycle transition stress.
    - `test_types_parity.py` (9 tests) & `test_types.ts` (9 assertions): TypeScript parity including `StreamState` and `AudioEventType`.
 
-**Total**: **177 tests passing (100% pass rate)**.  
+**Total**: **186 tests passing (100% pass rate)**.  
 **Production Code Coverage**: **92%** (`packages.audio`).  
-**Directory Coverage**: **96%** (`packages/audio`).
+**Pipeline Integration**: **3 passed** (`tests/integration/test_audio_pipeline.py`).
+
+---
+
+## 16. Troubleshooting Guide
+
+For actionable diagnosis steps, root causes, and verified solutions for common operational issues:
+- **No audio device found** (`AUDIO_DEVICE_NOT_FOUND`)
+- **Microphone permission denied** (`AUDIO_PERMISSION_DENIED`)
+- **Device unplugged during session** (`audio.device.lost` / `StreamState.DEVICE_LOST`)
+- **No speech detected / false silence**
+
+See the dedicated [Troubleshooting Guide](TROUBLESHOOTING.md).

@@ -99,9 +99,11 @@ def _safe_eval(node: ast.expr) -> float:
         The numeric result of the expression.
 
     Raises:
-        ValueError: If the expression contains an unsupported construct.
+        ValueError: If the expression contains an unsupported or unsafe construct.
     """
     if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            raise ValueError("Unsupported constant type: bool")
         if isinstance(node.value, (int, float)):
             return float(node.value)
         raise ValueError(f"Unsupported constant type: {type(node.value).__name__}")
@@ -112,6 +114,8 @@ def _safe_eval(node: ast.expr) -> float:
             raise ValueError(f"Unsupported binary operator: {op_type.__name__}")
         left = _safe_eval(node.left)
         right = _safe_eval(node.right)
+        if op_type is ast.Pow and (abs(right) > 1000 or abs(left) > 1e6):
+            raise ValueError("Exponentiation operands exceed safe bounds.")
         return _SAFE_OPERATORS[op_type](left, right)
 
     if isinstance(node, ast.UnaryOp):
@@ -160,6 +164,8 @@ class MockToolExecutor:
         self._cancellation_reason: Optional[str] = None
         self._fail_first_n_attempts: Dict[str, int] = {}
         self.execution_history: List[Dict[str, Any]] = []
+        # Week 3: Idempotency cache for deduplication and replay safety
+        self.idempotency_cache: Dict[str, WorkflowResult] = {}
 
     # ------------------------------------------------------------------
     # Public interface & Cancellation Controls
@@ -187,6 +193,38 @@ class MockToolExecutor:
     def set_fail_first_n_attempts(self, tool_name: str, count: int) -> None:
         """Helper for testing retries: fail the first N attempts of a tool before succeeding."""
         self._fail_first_n_attempts[tool_name] = count
+
+    @staticmethod
+    def compute_idempotency_key(
+        tool_name: str,
+        parameters: Dict[str, Any],
+        plan_id: Optional[str] = None,
+        step_id: Optional[str] = None,
+    ) -> str:
+        """Compute a deterministic SHA-256 hash for an execution request to prevent duplicate work."""
+        import hashlib
+        import json
+
+        serialized_params = json.dumps(parameters, sort_keys=True, default=str)
+        payload = f"{plan_id or ''}:{step_id or ''}:{tool_name}:{serialized_params}"
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+    def get_cached_result(self, idempotency_key: str) -> Optional[WorkflowResult]:
+        """Retrieve a cached result by idempotency key, if available."""
+        return self.idempotency_cache.get(idempotency_key)
+
+    def clear_idempotency_cache(self) -> None:
+        """Clear all cached idempotency results."""
+        self.idempotency_cache.clear()
+
+    def get_real_execution_count(self, tool_name: Optional[str] = None) -> int:
+        """Return count of actual non-cached tool dispatches."""
+        return sum(
+            1
+            for entry in self.execution_history
+            if not entry.get("cached", False)
+            and (tool_name is None or entry.get("tool_name") == tool_name)
+        )
 
     # ------------------------------------------------------------------
     # Single-Attempt Invocation
@@ -305,6 +343,7 @@ class MockToolExecutor:
         max_retries: int = 1,
         backoff_base_seconds: float = 0.01,
         granted_scopes: Optional[Collection[PermissionScope]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> WorkflowResult:
         """Execute a named harmless tool with retry resilience, timeout, and cancellation guards.
 
@@ -316,6 +355,7 @@ class MockToolExecutor:
             max_retries: Maximum total attempts.
             backoff_base_seconds: Multiplier for exponential backoff delay.
             granted_scopes: Optional permission scopes to enforce.
+            idempotency_key: Optional key to check or store cached successful results.
 
         Returns:
             A :class:`~packages.agentic_workflow.models.WorkflowResult`.
@@ -329,7 +369,8 @@ class MockToolExecutor:
                 error=f"Execution cancelled: {self._cancellation_reason}",
             )
 
-        # Enforce permission scopes if registry is available
+        # Enforce permission scopes before checking idempotency cache so
+        # unauthorized callers cannot bypass scope checks via cached results
         if granted_scopes is not None and self.registry is not None:
             try:
                 self.registry.enforce_permission(tool_name, granted_scopes)
@@ -341,6 +382,19 @@ class MockToolExecutor:
                     duration_ms=0.0,
                     error=str(err),
                 )
+
+        # Check idempotency cache: if already succeeded with this key, return immediately
+        if idempotency_key is not None and idempotency_key in self.idempotency_cache:
+            cached = self.idempotency_cache[idempotency_key]
+            if cached.success:
+                self.execution_history.append({
+                    "tool_name": tool_name,
+                    "parameters": dict(parameters),
+                    "timestamp": time.time(),
+                    "idempotency_key": idempotency_key,
+                    "cached": True,
+                })
+                return cached
 
         # Determine idempotency
         if is_idempotent is None:
@@ -371,6 +425,8 @@ class MockToolExecutor:
             )
 
             if last_result.success:
+                if idempotency_key is not None:
+                    self.idempotency_cache[idempotency_key] = last_result
                 return last_result
 
             # If attempt failed and more attempts remain for idempotent tool, backoff
@@ -403,6 +459,14 @@ class MockToolExecutor:
         step.execution_logs.append(
             f"[{step.started_at}] Started execution for step '{step.id}' ({step.tool_name})."
         )
+
+        # Resolve or compute idempotency key for safe replay and recovery
+        step_idempotency_key = getattr(step, "idempotency_key", None)
+        if not step_idempotency_key:
+            step_idempotency_key = self.compute_idempotency_key(
+                step.tool_name, step.parameters, step_id=step.id
+            )
+            step.idempotency_key = step_idempotency_key
 
         effective_idempotent = step.is_idempotent
         if self.registry is not None and self.registry.is_registered(step.tool_name):
@@ -453,14 +517,19 @@ class MockToolExecutor:
                 is_idempotent=effective_idempotent,
                 max_retries=1,
                 granted_scopes=granted_scopes,
+                idempotency_key=step_idempotency_key,
             )
 
             if last_result.success:
                 step.status = "completed"
                 step.result = last_result.output
                 step.completed_at = time.time()
+                cached_tag = " (idempotent cache hit)" if any(
+                    h.get("cached") and h.get("idempotency_key") == step_idempotency_key
+                    for h in self.execution_history
+                ) else ""
                 step.execution_logs.append(
-                    f"[{step.completed_at}] Step completed in {last_result.duration_ms:.2f}ms."
+                    f"[{step.completed_at}] Step completed in {last_result.duration_ms:.2f}ms{cached_tag}."
                 )
                 return last_result
 
@@ -549,6 +618,15 @@ class MockToolExecutor:
         directory: str = parameters.get("directory", "/")
         max_results: int = int(parameters.get("max_results", 10))
 
+        if not isinstance(pattern, str) or not isinstance(directory, str):
+            raise ValueError("file.search 'pattern' and 'directory' must be strings.")
+        if "\x00" in pattern or "\x00" in directory:
+            raise ValueError("Null bytes are not permitted in file.search parameters.")
+        if ".." in directory.replace("\\", "/").split("/") or ".." in pattern.replace("\\", "/").split("/"):
+            raise ValueError("Path traversal ('..') is not permitted in file.search parameters.")
+        if max_results < 0:
+            raise ValueError("file.search 'max_results' must be non-negative.")
+
         # Strip leading wildcard for extension extraction
         ext = pattern.lstrip("*").lstrip(".")
         ext = ext if ext else "file"
@@ -587,8 +665,10 @@ class MockToolExecutor:
         """
         expression: str = parameters.get("expression", "")
 
-        if not expression:
-            raise ValueError("calc.evaluate requires a non-empty 'expression' parameter.")
+        if not isinstance(expression, str) or not expression.strip():
+            raise ValueError("calc.evaluate requires a non-empty string 'expression' parameter.")
+        if len(expression) > 500:
+            raise ValueError("calc.evaluate 'expression' exceeds maximum allowed length (500 chars).")
 
         try:
             tree = ast.parse(expression, mode="eval")

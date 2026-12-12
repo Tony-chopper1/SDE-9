@@ -550,4 +550,191 @@ describe('TypedVoicebotClient', () => {
       expect(onStatusChange).toHaveBeenCalledWith('Disconnected');
     });
   });
+
+  describe('submitApprovalDecision() and processPipeline()', () => {
+    it('submits approval decision to /approvals/{request_id}/decision', async () => {
+      const mockResp = {
+        success: true,
+        data: {
+          approval: {
+            request_id: 'req-123',
+            plan_id: 'plan-1',
+            session_id: 'sess-1',
+            safety_level: 'C',
+            status: 'APPROVED',
+          },
+          executed: true,
+        },
+        timestamp: 1730000000,
+      };
+
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => mockResp,
+      } as Response);
+
+      const res = await client.submitApprovalDecision('req-123', 'APPROVED', 'Looks good');
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        `${mockBaseUrl}/approvals/req-123/decision`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            decision: 'APPROVED',
+            reason: 'Looks good',
+            decided_by: 'operator',
+            execute_on_approve: true,
+          }),
+        }
+      );
+      expect(res.data?.approval.status).toBe('APPROVED');
+    });
+
+    it('throws clear HTTP error on duplicate (409) or expired (410) approval', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: false,
+        status: 409,
+      } as Response);
+      await expect(
+        client.submitApprovalDecision('req-dup', 'APPROVED')
+      ).rejects.toThrow('Approval decision failed with HTTP 409');
+
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: false,
+        status: 410,
+      } as Response);
+      await expect(
+        client.submitApprovalDecision('req-exp', 'APPROVED')
+      ).rejects.toThrow('Approval decision failed with HTTP 410');
+    });
+
+    it('calls /pipeline/process with session_id and options', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          data: {
+            session_id: 'sess-pipe',
+            mock_mode: true,
+            audio: {},
+            transcription: { text: 'hello', segments: [] },
+            reasoning: {},
+            workflow: { status: 'completed' },
+          },
+          timestamp: 1730000000,
+        }),
+      } as Response);
+
+      const res = await client.processPipeline({
+        session_id: 'sess-pipe',
+        phrase_index: 5,
+      });
+      expect(globalThis.fetch).toHaveBeenCalledWith(`${mockBaseUrl}/pipeline/process`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: 'sess-pipe', phrase_index: 5 }),
+      });
+      expect(res.data?.transcription.text).toBe('hello');
+    });
+
+    it('extracts message_safe_for_user from backend error envelopes', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: false,
+        status: 409,
+        json: async () => ({
+          success: false,
+          error: {
+            code: 'HTTP_409',
+            message_safe_for_user: 'Request conflicts with the current resource state',
+          },
+        }),
+      } as Response);
+
+      await expect(
+        client.submitApprovalDecision('req-409', 'APPROVED')
+      ).rejects.toThrow(
+        'Approval decision failed with HTTP 409: Request conflicts with the current resource state'
+      );
+    });
+  });
+
+  describe('session lifecycle and workflow control endpoints', () => {
+    it('supports pauseSession, resumeSession, and stopSession with optional Idempotency-Key', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          session_id: 'sess-ctrl-1',
+          status: 'paused',
+          created_at: 1730000000,
+        }),
+      } as Response));
+
+      const paused = await client.pauseSession('sess-ctrl-1', 'idem-pause');
+      expect(fetchSpy).toHaveBeenNthCalledWith(
+        1,
+        `${mockBaseUrl}/sessions/sess-ctrl-1/pause`,
+        {
+          method: 'POST',
+          headers: { 'Idempotency-Key': 'idem-pause' },
+        }
+      );
+      expect(paused.data?.status).toBe('paused');
+
+      await client.resumeSession('sess-ctrl-1');
+      expect(fetchSpy).toHaveBeenNthCalledWith(
+        2,
+        `${mockBaseUrl}/sessions/sess-ctrl-1/resume`,
+        {
+          method: 'POST',
+          headers: {},
+        }
+      );
+
+      await client.stopSession('sess-ctrl-1', 'idem-stop');
+      expect(fetchSpy).toHaveBeenNthCalledWith(
+        3,
+        `${mockBaseUrl}/sessions/sess-ctrl-1/stop`,
+        {
+          method: 'POST',
+          headers: { 'Idempotency-Key': 'idem-stop' },
+        }
+      );
+    });
+
+    it('supports listSessionApprovals, getWorkflowPlan, getWorkflowAudit, resumeWorkflow, and retryWorkflowStep', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          data: {},
+          timestamp: 1730000000,
+        }),
+      } as Response);
+
+      await client.listSessionApprovals('sess-w1');
+      expect(fetchSpy).toHaveBeenCalledWith(`${mockBaseUrl}/sessions/sess-w1/approvals`);
+
+      await client.getWorkflowPlan('plan-w1');
+      expect(fetchSpy).toHaveBeenCalledWith(`${mockBaseUrl}/workflows/plan-w1`);
+
+      await client.getWorkflowAudit('plan-w1');
+      expect(fetchSpy).toHaveBeenCalledWith(`${mockBaseUrl}/workflows/plan-w1/audit`);
+
+      await client.resumeWorkflow('plan-w1');
+      expect(fetchSpy).toHaveBeenCalledWith(`${mockBaseUrl}/workflows/plan-w1/resume`, {
+        method: 'POST',
+      });
+
+      await client.retryWorkflowStep('plan-w1', 'step-1', { path: 'notes.md' });
+      expect(fetchSpy).toHaveBeenCalledWith(`${mockBaseUrl}/workflows/plan-w1/steps/step-1/retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ new_parameters: { path: 'notes.md' } }),
+      });
+    });
+  });
 });

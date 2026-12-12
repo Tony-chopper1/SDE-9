@@ -77,6 +77,36 @@ class EventService:
                 if not subscribers:
                     self.subscribers.pop(session_id, None)
 
+    def publish_event_sync(
+        self,
+        session_id: UUID,
+        data: EventCreate,
+    ) -> EventRecord:
+        """Synchronously record an event and notify live SSE queues if a loop is active."""
+        event = EventRecord(
+            session_id=session_id,
+            event_type=data.event_type,
+            schema_version=data.schema_version,
+            producer=data.producer,
+            payload=data.payload,
+        )
+        self.events.setdefault(session_id, []).append(event)
+
+        subscribers = list(self.subscribers.get(session_id, set()))
+        if subscribers:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+
+            for queue in subscribers:
+                if loop is not None:
+                    loop.call_soon_threadsafe(queue.put_nowait, event)
+                else:
+                    queue.put_nowait(event)
+
+        return event
+
     def get_events(self, session_id: UUID):
         return list(self.events.get(session_id, []))
 

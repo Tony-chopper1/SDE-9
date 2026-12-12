@@ -12,6 +12,7 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from packages.context_reasoning.capture_adapter import compute_frame_digest
+from packages.context_reasoning.latency_instrumentation import LatencyInstrumenter
 from packages.context_reasoning.models import (
     ContextBuilderConfig,
     ContextItem,
@@ -22,6 +23,9 @@ from packages.context_reasoning.models import (
     ScreenContext,
     WindowContext,
 )
+from packages.context_reasoning.redaction import get_redacting_logger, redact_sensitive_text
+
+_logger = get_redacting_logger(__name__)
 
 
 def approximate_tokens(text: str) -> int:
@@ -353,74 +357,97 @@ class ContextBuilder:
         Returns:
             Optimized, bounded ReasoningRequest within token_budget.
         """
-        current_time = now if now is not None else time.time()
-        effective_query = (query or raw_context.user_query or "").strip()
-        total_budget = self.config.token_budget
+        instrumenter = LatencyInstrumenter()
+        with instrumenter.stage("context_build"):
+            current_time = now if now is not None else time.time()
+            effective_query = redact_sensitive_text((query or raw_context.user_query or "").strip())
+            total_budget = self.config.token_budget
 
-        # 1. Budget Allocations:
-        # - Query & Basic Metadata: ~15%
-        # - Active Window & Screen Snippet: ~35%
-        # - Dialogue History: ~25%
-        # - Context Items & Knowledge: ~25%
-        query_tokens = approximate_tokens(effective_query)
-        remaining_budget = max(32, total_budget - query_tokens)
+            # 1. Budget Allocations:
+            query_tokens = approximate_tokens(effective_query)
+            remaining_budget = max(32, total_budget - query_tokens)
 
-        # 2. Stale & Duplicate Screen Frame Filtering
-        screen_frame = raw_context.screen_context
-        screen_to_include: Optional[ScreenContext] = None
-        stale_frame_dropped = False
-        duplicate_frame_dropped = False
+            # 2. Stale & Duplicate Screen Frame Filtering
+            screen_frame = raw_context.screen_context
+            screen_to_include: Optional[ScreenContext] = None
+            stale_frame_dropped = False
+            duplicate_frame_dropped = False
 
-        if screen_frame is not None:
-            if self.is_screen_stale(screen_frame, current_time):
-                stale_frame_dropped = True
-            else:
-                digest = compute_frame_digest(screen_frame)
-                if self._last_screen_digest is not None and digest == self._last_screen_digest:
-                    duplicate_frame_dropped = True
+            if screen_frame is not None:
+                if self.is_screen_stale(screen_frame, current_time):
+                    stale_frame_dropped = True
                 else:
-                    screen_tokens = approximate_tokens(screen_frame.visible_text or "")
-                    screen_allowance = int(remaining_budget * 0.35)
-                    if screen_tokens <= screen_allowance:
-                        screen_to_include = screen_frame
-                        self._last_screen_digest = digest
-                        remaining_budget -= screen_tokens
+                    digest = compute_frame_digest(screen_frame)
+                    if self._last_screen_digest is not None and digest == self._last_screen_digest:
+                        duplicate_frame_dropped = True
+                    else:
+                        screen_tokens = approximate_tokens(screen_frame.visible_text or "")
+                        screen_allowance = int(remaining_budget * 0.35)
+                        if screen_tokens <= screen_allowance:
+                            redacted_screen_text = (
+                                redact_sensitive_text(screen_frame.visible_text)
+                                if screen_frame.visible_text
+                                else screen_frame.visible_text
+                            )
+                            screen_to_include = screen_frame.model_copy(
+                                update={"visible_text": redacted_screen_text}
+                            )
+                            self._last_screen_digest = digest
+                            remaining_budget -= screen_tokens
 
-        # 3. Active Window Budgeting
-        active_window = raw_context.active_window
-        window_snippet = active_window.visible_snippet or ""
-        snippet_tokens = approximate_tokens(window_snippet)
-        window_allowance = int(remaining_budget * 0.40)
+            # 3. Active Window Budgeting
+            active_window = raw_context.active_window
+            window_snippet = redact_sensitive_text(active_window.visible_snippet or "")
+            snippet_tokens = approximate_tokens(window_snippet)
+            window_allowance = int(remaining_budget * 0.40)
 
-        if snippet_tokens > window_allowance and window_snippet:
-            # Truncate visible snippet to fit window allowance
-            char_limit = window_allowance * 4
-            truncated_snippet = window_snippet[:char_limit] + "\n... [truncated to fit token budget]"
-            active_window = WindowContext(
-                app_name=active_window.app_name,
-                window_title=active_window.window_title,
-                app_type=active_window.app_type,
-                visible_snippet=truncated_snippet,
-                url=active_window.url,
-                metadata=active_window.metadata,
+            if snippet_tokens > window_allowance and window_snippet:
+                char_limit = window_allowance * 4
+                truncated_snippet = window_snippet[:char_limit] + "\n... [truncated to fit token budget]"
+                active_window = WindowContext(
+                    app_name=active_window.app_name,
+                    window_title=active_window.window_title,
+                    app_type=active_window.app_type,
+                    visible_snippet=truncated_snippet,
+                    url=active_window.url,
+                    metadata=active_window.metadata,
+                )
+                remaining_budget -= approximate_tokens(truncated_snippet)
+            else:
+                if active_window.visible_snippet is not None:
+                    active_window = active_window.model_copy(update={"visible_snippet": window_snippet})
+                remaining_budget -= snippet_tokens
+
+            # 4. History Selection (recency prioritized)
+            history_allowance = int(remaining_budget * 0.50)
+            selected_history, history_tokens = self.select_history_turns(
+                raw_context.history, history_allowance
             )
-            remaining_budget -= approximate_tokens(truncated_snippet)
-        else:
-            remaining_budget -= snippet_tokens
+            selected_history = [
+                t.model_copy(update={"content": redact_sensitive_text(t.content)})
+                for t in selected_history
+            ]
+            remaining_budget -= history_tokens
 
-        # 4. History Selection (recency prioritized)
-        history_allowance = int(remaining_budget * 0.50)
-        selected_history, history_tokens = self.select_history_turns(
-            raw_context.history, history_allowance
-        )
-        remaining_budget -= history_tokens
+            # 5. Stale Context Items Filtering & Relevance Selection
+            fresh_items = self.filter_stale_items(raw_context.context_items, current_time)
+            selected_items, items_tokens = self.rank_and_select_items(
+                effective_query, fresh_items, remaining_budget, current_time
+            )
+            selected_items = [
+                item.model_copy(update={"content": redact_sensitive_text(item.content)})
+                for item in selected_items
+            ]
+            remaining_budget -= items_tokens
 
-        # 5. Stale Context Items Filtering & Relevance Selection
-        fresh_items = self.filter_stale_items(raw_context.context_items, current_time)
-        selected_items, items_tokens = self.rank_and_select_items(
-            effective_query, fresh_items, remaining_budget, current_time
+        latency_ms = instrumenter.report_ms()
+        _logger.debug(
+            "Built bounded context session=%s query=%s retained_items=%d latency_ms=%s",
+            raw_context.session_id,
+            effective_query,
+            len(selected_items),
+            latency_ms,
         )
-        remaining_budget -= items_tokens
 
         # 6. Assemble Pruned Bounded ConversationContext
         bounded_context = ConversationContext(
@@ -440,6 +467,7 @@ class ContextBuilder:
                 "items_dropped": len(raw_context.context_items) - len(selected_items),
                 "stale_frame_dropped": stale_frame_dropped,
                 "duplicate_frame_dropped": duplicate_frame_dropped,
+                "latency_ms": latency_ms,
             },
         )
 

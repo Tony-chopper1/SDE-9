@@ -15,6 +15,7 @@ import time
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Set, Tuple
 
+from packages.context_reasoning.latency_instrumentation import LatencyInstrumenter
 from packages.context_reasoning.models import (
     Observation,
     ReasoningRequest,
@@ -22,7 +23,10 @@ from packages.context_reasoning.models import (
     SourceReference,
 )
 from packages.context_reasoning.prompt_manager import sanitize_untrusted_text
+from packages.context_reasoning.redaction import get_redacting_logger, redact_sensitive_text
 from packages.context_reasoning.workflow_proposal import WorkflowProposal
+
+_logger = get_redacting_logger(__name__)
 
 _STOPWORDS: Set[str] = {
     "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
@@ -51,21 +55,17 @@ class GroundedReasoner:
         self,
         min_match_ratio: float = 0.3,
         max_observation_age_seconds: float = 60.0,
+        instrumenter: Optional[LatencyInstrumenter] = None,
     ) -> None:
         self.min_match_ratio = min_match_ratio
         self.max_observation_age_seconds = max_observation_age_seconds
+        self.instrumenter = instrumenter or LatencyInstrumenter()
+        self.last_latency_ms: Dict[str, float] = {}
 
     @classmethod
     def process(cls, text: str) -> SimpleNamespace:
-        """Sanitize and redact sensitive PII/tokens (emails, bearer/API tokens) from text."""
-        masked = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "<redacted>", text or "")
-        masked = re.sub(r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", r"\1<redacted>", masked)
-        masked = re.sub(
-            r"(?i)\b(api[_-]?key|token|password|secret)\b(\s*[:=]\s*)([^\s,;]+)",
-            r"\1\2<redacted>",
-            masked,
-        )
-        return SimpleNamespace(processed_text=masked)
+        """Sanitize and redact sensitive PII/tokens from text for quick inspection."""
+        return SimpleNamespace(processed_text=redact_sensitive_text(text or ""))
 
     @staticmethod
     def _tokenize(text: str) -> Set[str]:
@@ -84,12 +84,13 @@ class GroundedReasoner:
 
     @classmethod
     def sanitize_observation_content(cls, content: str, is_trusted: bool) -> Tuple[str, bool]:
-        """Sanitize untrusted content and strip lines containing injection directives."""
+        """Redact sensitive text, sanitize untrusted content, and strip injection directives."""
+        redacted = redact_sensitive_text(content or "")
         if is_trusted:
-            return content.strip(), False
+            return redacted.strip(), False
 
-        sanitized = sanitize_untrusted_text(content or "")
-        injection_found = cls.contains_prompt_injection(content or "")
+        sanitized = sanitize_untrusted_text(redacted)
+        injection_found = cls.contains_prompt_injection(redacted)
         if not injection_found:
             return sanitized.strip(), False
 
@@ -182,11 +183,16 @@ class GroundedReasoner:
         now: Optional[float] = None,
     ) -> ReasoningResult:
         """Produce a grounded ReasoningResult backed by non-stale, non-duplicate observations."""
-        query = (request.query or "").strip()
+        self.instrumenter.reset()
+        query = redact_sensitive_text((request.query or "").strip())
         steps: List[str] = [f"GroundedReasoner received query: '{query}'"]
+        _logger.info("GroundedReasoner processing query=%s", query)
 
         if not query:
-            steps.append("Empty query - returning idle response.")
+            with self.instrumenter.stage("synthesize_response"):
+                steps.append("Empty query - returning idle response.")
+            latency_report = self.instrumenter.report_ms()
+            self.last_latency_ms = latency_report
             return ReasoningResult(
                 intent="IDLE",
                 requires_tool=False,
@@ -194,45 +200,50 @@ class GroundedReasoner:
                 confidence=1.0,
                 reasoning_steps=steps,
                 source_references=[],
-                metadata={},
+                metadata={"latency_ms": latency_report},
             )
 
-        raw_observations = self._collect_observations(request)
-        observations, stale_dropped, duplicate_dropped = self.filter_observations(
-            raw_observations, now=now or request.timestamp
-        )
-        if stale_dropped or duplicate_dropped:
-            steps.append(
-                f"Filtered observations: dropped {stale_dropped} stale and {duplicate_dropped} duplicate."
+        with self.instrumenter.stage("filter_observations"):
+            raw_observations = self._collect_observations(request)
+            observations, stale_dropped, duplicate_dropped = self.filter_observations(
+                raw_observations, now=now or request.timestamp
             )
+            if stale_dropped or duplicate_dropped:
+                steps.append(
+                    f"Filtered observations: dropped {stale_dropped} stale and {duplicate_dropped} duplicate."
+                )
 
         relevant: List[Tuple[Observation, str]] = []
         injection_detected = False
 
-        for obs in observations:
-            # Screen observations are always treated as untrusted external data.
-            is_trusted = bool(obs.source.is_trusted and obs.source.source_type != "screen")
-            safe_content, had_injection = self.sanitize_observation_content(
-                obs.content, is_trusted=is_trusted
-            )
-            if had_injection:
-                injection_detected = True
-                steps.append(
-                    f"Security boundary: ignored untrusted injection directive in {obs.source.source_type}:{obs.source.source_id}."
+        with self.instrumenter.stage("sanitize_and_match"):
+            for obs in observations:
+                # Screen observations are always treated as untrusted external data.
+                is_trusted = bool(obs.source.is_trusted and obs.source.source_type != "screen")
+                safe_content, had_injection = self.sanitize_observation_content(
+                    obs.content, is_trusted=is_trusted
                 )
-            if not safe_content:
-                continue
+                if had_injection:
+                    injection_detected = True
+                    steps.append(
+                        f"Security boundary: ignored untrusted injection directive in {obs.source.source_type}:{obs.source.source_id}."
+                    )
+                if not safe_content:
+                    continue
 
-            rel = self._relevance(query, safe_content)
-            if rel >= self.min_match_ratio:
-                relevant.append((obs, safe_content))
-                steps.append(f"Observation {obs.observation_id} matched (rel={rel:.2f})")
+                rel = self._relevance(query, safe_content)
+                if rel >= self.min_match_ratio:
+                    relevant.append((obs, safe_content))
+                    steps.append(f"Observation {obs.observation_id} matched (rel={rel:.2f})")
 
         if not relevant:
-            if injection_detected:
-                steps.append("Prompt injection blocked; no safe grounded evidence remains.")
-            else:
-                steps.append("Not enough evidence found in active observations - returning NO_EVIDENCE.")
+            with self.instrumenter.stage("synthesize_response"):
+                if injection_detected:
+                    steps.append("Prompt injection blocked; no safe grounded evidence remains.")
+                else:
+                    steps.append("Not enough evidence found in active observations - returning NO_EVIDENCE.")
+            latency_report = self.instrumenter.report_ms()
+            self.last_latency_ms = latency_report
             return ReasoningResult(
                 intent="NO_EVIDENCE",
                 requires_tool=False,
@@ -247,34 +258,40 @@ class GroundedReasoner:
                     "duplicate_dropped": duplicate_dropped,
                     "injection_detected": injection_detected,
                     "injection_blocked": injection_detected,
+                    "latency_ms": latency_report,
                 },
             )
 
-        citations: List[str] = []
-        answer_parts: List[str] = []
-        refs: List[SourceReference] = []
-        seen_ref_keys: Set[Tuple[str, str, Optional[str]]] = set()
+        with self.instrumenter.stage("synthesize_response"):
+            citations: List[str] = []
+            answer_parts: List[str] = []
+            refs: List[SourceReference] = []
+            seen_ref_keys: Set[Tuple[str, str, Optional[str]]] = set()
 
-        for obs, safe_content in relevant:
-            src = obs.source
-            # Never elevate untrusted screen sources to trusted.
-            safe_src = (
-                src.model_copy(update={"is_trusted": False})
-                if src.source_type == "screen"
-                else src
-            )
-            citations.append(f"[{safe_src.source_type.upper()}:{safe_src.source_id}]")
-            answer_parts.append(safe_content)
-            ref_key = (safe_src.source_id, safe_src.source_type, safe_src.title)
-            if ref_key not in seen_ref_keys:
-                seen_ref_keys.add(ref_key)
-                refs.append(safe_src)
+            for obs, safe_content in relevant:
+                src = obs.source
+                # Never elevate untrusted screen sources to trusted.
+                safe_src = (
+                    src.model_copy(update={"is_trusted": False})
+                    if src.source_type == "screen"
+                    else src
+                )
+                citations.append(f"[{safe_src.source_type.upper()}:{safe_src.source_id}]")
+                answer_parts.append(safe_content)
+                ref_key = (safe_src.source_id, safe_src.source_type, safe_src.title)
+                if ref_key not in seen_ref_keys:
+                    seen_ref_keys.add(ref_key)
+                    refs.append(safe_src)
 
-        answer = " ".join(answer_parts)
-        citation_str = " ".join(dict.fromkeys(citations))
-        full_response = f"{answer} {citation_str}".strip()
+            answer = " ".join(answer_parts)
+            citation_str = " ".join(dict.fromkeys(citations))
+            full_response = f"{answer} {citation_str}".strip()
+            steps.append("Constructed grounded answer with source references.")
 
-        steps.append("Constructed grounded answer with source references.")
+        latency_report = self.instrumenter.report_ms()
+        self.last_latency_ms = latency_report
+        _logger.info("GroundedReasoner latency: %s", self.instrumenter.format_report())
+
         return ReasoningResult(
             intent="GROUND_TRUTH",
             requires_tool=False,
@@ -289,6 +306,7 @@ class GroundedReasoner:
                 "duplicate_dropped": duplicate_dropped,
                 "injection_detected": injection_detected,
                 "untrusted_sources_treated_as_data": any(not r.is_trusted for r in refs),
+                "latency_ms": latency_report,
             },
         )
 

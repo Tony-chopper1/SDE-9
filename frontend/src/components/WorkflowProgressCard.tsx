@@ -1,23 +1,59 @@
 import React, { useEffect, useRef, useState, useMemo } from 'react';
-import { ActionPlan, StepStatus } from '../types/workflow';
+import { ActionPlan, StepStatus, WorkflowAuditSummary } from '../types/workflow';
 
 export interface WorkflowProgressCardProps {
   plan: ActionPlan | null;
   isMockMode?: boolean;
   isDemoPlan?: boolean;
+  liveBackendEnabled?: boolean;
+  auditSummary?: WorkflowAuditSummary | null;
+  isAuditLoading?: boolean;
   onTriggerDemoPlan?: () => void;
   onClearPlan?: () => void;
+  onResumePlan?: (planId: string) => void;
+  onRetryStep?: (planId: string, stepId: string) => void;
+  onLoadAudit?: (planId: string) => void;
+}
+
+const SENSITIVE_KEY_PATTERN = /(token|secret|password|api_?key|auth|credential)/i;
+
+function formatRedactedPreview(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  try {
+    const sanitized = JSON.stringify(value, (key, val) => {
+      if (key && SENSITIVE_KEY_PATTERN.test(key)) {
+        return '[REDACTED]';
+      }
+      return val;
+    });
+    if (!sanitized) return '';
+    return sanitized.length > 140 ? `${sanitized.slice(0, 137)}...` : sanitized;
+  } catch {
+    return '[unserializable]';
+  }
 }
 
 export const WorkflowProgressCard: React.FC<WorkflowProgressCardProps> = ({
   plan,
   isMockMode = false,
   isDemoPlan = false,
+  liveBackendEnabled = false,
+  auditSummary = null,
+  isAuditLoading = false,
   onTriggerDemoPlan,
   onClearPlan,
+  onResumePlan,
+  onRetryStep,
+  onLoadAudit,
 }) => {
   const [announcement, setAnnouncement] = useState<string>('');
+  const [isAuditOpen, setIsAuditOpen] = useState<boolean>(false);
   const prevSignatureRef = useRef<string>('');
+
+  // Reset audit drawer when plan changes
+  useEffect(() => {
+    setIsAuditOpen(false);
+  }, [plan?.plan_id]);
 
   // Calculate progress: completed steps divided by total steps
   const { totalSteps, completedSteps, progressPercent } = useMemo(() => {
@@ -133,7 +169,7 @@ export const WorkflowProgressCard: React.FC<WorkflowProgressCardProps> = ({
                 onClick={onTriggerDemoPlan}
                 aria-label="Load simulated demo workflow plan"
               >
-                Load Simulated Demo Plan
+                Load Simulated Demo Workflow Plan
               </button>
             </div>
           )}
@@ -146,6 +182,22 @@ export const WorkflowProgressCard: React.FC<WorkflowProgressCardProps> = ({
       </section>
     );
   }
+
+  // Only allow live Resume when plan is not demo, backend session exists, and approval gate is satisfied
+  const canResumePlan =
+    liveBackendEnabled &&
+    !isDemoPlan &&
+    Boolean(onResumePlan) &&
+    (!plan.requires_approval || Boolean(plan.approved_at)) &&
+    (plan.status === 'FAILED' || plan.status === 'APPROVED' || plan.status === 'PLANNING');
+
+  const handleToggleAudit = () => {
+    const next = !isAuditOpen;
+    setIsAuditOpen(next);
+    if (next && onLoadAudit && !isDemoPlan) {
+      onLoadAudit(plan.plan_id);
+    }
+  };
 
   // Active Workflow State
   return (
@@ -201,6 +253,66 @@ export const WorkflowProgressCard: React.FC<WorkflowProgressCardProps> = ({
         </div>
       </div>
 
+      {/* Live Workflow Controls (Resume & Audit Trail) */}
+      {liveBackendEnabled && !isDemoPlan && (
+        <div className="workflow-live-controls">
+          {canResumePlan && onResumePlan && (
+            <button
+              type="button"
+              className="workflow-action-btn resume-plan-btn"
+              onClick={() => onResumePlan(plan.plan_id)}
+              aria-label="Resume workflow from checkpoint"
+            >
+              ▶ Resume Workflow
+            </button>
+          )}
+          {onLoadAudit && (
+            <button
+              type="button"
+              className="workflow-action-btn audit-plan-btn"
+              onClick={handleToggleAudit}
+              aria-expanded={isAuditOpen}
+              aria-label="Toggle workflow audit trail"
+            >
+              {isAuditOpen ? 'Hide Audit Trail' : 'Audit Trail'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Expandable Audit Trail Drawer */}
+      {isAuditOpen && (
+        <div className="workflow-audit-panel" role="region" aria-label="Workflow Audit Trail">
+          <div className="audit-panel-header">
+            <span className="audit-title">SAFE DECISION & STEP AUDIT TRAIL</span>
+            <span className="audit-plan-id">{plan.plan_id}</span>
+          </div>
+          {isAuditLoading ? (
+            <p className="audit-loading">Loading audit records...</p>
+          ) : auditSummary ? (
+            <div className="audit-sections">
+              <div className="audit-stat-row">
+                <span>Decisions: {auditSummary.decision_audit_trail.length}</span>
+                <span>Steps Logged: {auditSummary.step_audit_trail.length}</span>
+                <span>Checkpoints: {auditSummary.checkpoints.length}</span>
+              </div>
+              {auditSummary.decision_audit_trail.length > 0 && (
+                <ul className="audit-entries-list">
+                  {auditSummary.decision_audit_trail.map((ev, i) => (
+                    <li key={`${ev.request_id || 'dec'}-${i}`} className="audit-entry-item">
+                      <strong>{ev.decision}</strong>
+                      {ev.reason ? ` — ${ev.reason}` : ''}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ) : (
+            <p className="audit-loading">No audit entries recorded yet.</p>
+          )}
+        </div>
+      )}
+
       {/* Progress Bar with Accessible Semantics */}
       <div className="workflow-progress-section">
         <div className="progress-meta">
@@ -225,10 +337,17 @@ export const WorkflowProgressCard: React.FC<WorkflowProgressCardProps> = ({
         </div>
       </div>
 
-      {/* Step List with Semantic Ordered List */}
+      {/* Connected Step Trace Cards */}
       <ol className="workflow-steps-list" aria-label="Workflow execution steps">
         {plan.steps.map((step) => {
           const isCurrent = step.step_number === plan.current_step_index + 1;
+          const preview =
+            step.result !== undefined
+              ? formatRedactedPreview(step.result)
+              : step.parameters && Object.keys(step.parameters).length > 0
+                ? formatRedactedPreview(step.parameters)
+                : '';
+
           return (
             <li
               key={step.id || `step-${step.step_number}`}
@@ -245,6 +364,12 @@ export const WorkflowProgressCard: React.FC<WorkflowProgressCardProps> = ({
                 <div className="step-top-row">
                   <span className="step-description">{step.description}</span>
                   <div className="step-badges-group">
+                    <span
+                      className={`safety-badge step-safety-chip safety-${step.safety_level.toLowerCase()}`}
+                      aria-label={`Step ${step.step_number} safety level ${step.safety_level}`}
+                    >
+                      Tier {step.safety_level}
+                    </span>
                     <code className="step-tool-name">{step.tool_name}</code>
                     <span
                       className={`step-status-pill pill-${step.status}`}
@@ -256,11 +381,36 @@ export const WorkflowProgressCard: React.FC<WorkflowProgressCardProps> = ({
                   </div>
                 </div>
 
-                {/* Failed Error Message Callout */}
-                {step.status === 'failed' && step.error && (
-                  <div className="step-error-callout" role="alert">
-                    <span className="error-title">Execution Error:</span> {step.error}
+                {preview && (
+                  <div className="step-trace-preview">
+                    <span className="trace-preview-label">
+                      {step.result !== undefined ? 'Output:' : 'Args:'}
+                    </span>
+                    <code className="trace-preview-code">{preview}</code>
                   </div>
+                )}
+
+                {/* Failed Error Message Callout + Optional Live Retry Action */}
+                {step.status === 'failed' && (
+                  <>
+                    {step.error && (
+                      <div className="step-error-callout" role="alert">
+                        <span className="error-title">Execution Error:</span> {step.error}
+                      </div>
+                    )}
+                    {liveBackendEnabled && !isDemoPlan && onRetryStep && (
+                      <div className="step-retry-row">
+                        <button
+                          type="button"
+                          className="workflow-action-btn retry-step-btn"
+                          onClick={() => onRetryStep(plan.plan_id, step.id)}
+                          aria-label={`Retry step ${step.step_number}`}
+                        >
+                          ↻ Retry Step
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
 
                 {/* Rejected State Callout */}

@@ -17,7 +17,12 @@ venv/
 node_modules/
 dist/
 build/
+!frontend/build/
+!frontend/build/**
 coverage/
+frontend/dist-desktop/
+frontend/release/
+frontend/test-results/
 
 # Editors and operating systems
 .vscode/

@@ -159,13 +159,6 @@ export const TranscriptTimeline: React.FC<TranscriptTimelineProps> = ({
                 className={`timeline-segment-item ${seg.is_final ? 'is-final' : 'is-interim'}`}
                 style={{
                   minHeight: `${itemHeight - 12}px`,
-                  display: 'flex',
-                  alignItems: 'flex-start',
-                  gap: '12px',
-                  padding: '10px 14px',
-                  borderBottom: '1px solid #e2e8f0',
-                  backgroundColor: seg.is_final ? '#ffffff' : '#f8fafc',
-                  transition: 'background-color 0.15s ease',
                 }}
               >
                 <div className="segment-meta" style={{ flexShrink: 0 }}>

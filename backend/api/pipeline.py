@@ -34,6 +34,21 @@ class PipelineRequest(BaseModel):
         max_length=1400000,
         description="Optional Base64-encoded mock audio",
     )
+    phrase_index: int = Field(
+        default=0,
+        ge=0,
+        description="Deterministic mock phrase index for FakeTranscriberService",
+    )
+    transcript_override: str | None = Field(
+        default=None,
+        max_length=2000,
+        description="Optional simulated transcript text override for end-to-end integration tests",
+    )
+    approval_ttl_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description="Optional TTL override (seconds) when plan triggers human approval gate",
+    )
 
 
 PIPELINE_RESPONSE_EXAMPLE = {
@@ -206,7 +221,7 @@ def verify_pipeline_authorization(api_key: str | None) -> None:
         },
     },
 )
-def process_pipeline(
+async def process_pipeline(
     payload: PipelineRequest = Body(
         ...,
         openapi_examples={
@@ -228,7 +243,7 @@ def process_pipeline(
     request: Request = None,
     x_api_key: str | None = Header(default=None),
 ):
-    """Process audio through the complete mock pipeline."""
+    """Process audio through the complete integrated pipeline and publish SSE events."""
 
     verify_pipeline_authorization(x_api_key)
 
@@ -261,7 +276,7 @@ def process_pipeline(
             )
 
     try:
-        result = pipeline_service.process_audio(
+        result = await pipeline_service.process_audio_async(
             session_id=payload.session_id,
             audio_data=audio_data,
             correlation_id=getattr(
@@ -269,6 +284,9 @@ def process_pipeline(
                 "correlation_id",
                 None,
             ),
+            phrase_index=payload.phrase_index,
+            transcript_override=payload.transcript_override,
+            approval_ttl_seconds=payload.approval_ttl_seconds,
         )
     except ValueError:
         raise HTTPException(

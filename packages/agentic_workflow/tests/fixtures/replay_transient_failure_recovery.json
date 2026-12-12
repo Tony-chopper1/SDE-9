@@ -1,0 +1,40 @@
+{
+  "fixture_id": "replay_transient_failure_recovery",
+  "description": "Idempotent calc.evaluate fails once transiently and recovers on retry.",
+  "scenario_type": "failed_step_recovery",
+  "session_id": "replay-sess-003",
+  "goal": "Recover from transient calculation failure",
+  "steps": [
+    {
+      "id": "step-calc-retry",
+      "step_number": 1,
+      "description": "Evaluate expression with transient failure",
+      "tool_name": "calc.evaluate",
+      "parameters": {
+        "expression": "40 + 2"
+      },
+      "safety_level": "A",
+      "depends_on": [],
+      "is_idempotent": true
+    }
+  ],
+  "approval_decision": null,
+  "simulated_failures": {
+    "calc.evaluate": 1
+  },
+  "expected": {
+    "final_state": "IDLE",
+    "plan_status": "COMPLETED",
+    "real_execution_count": 2,
+    "step_statuses": {
+      "step-calc-retry": "completed"
+    },
+    "step_outputs": {
+      "step-calc-retry": {
+        "expression": "40 + 2",
+        "result": 42.0
+      }
+    },
+    "audit_decisions": []
+  }
+}
