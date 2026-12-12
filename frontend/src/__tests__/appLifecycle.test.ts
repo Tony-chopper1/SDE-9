@@ -101,6 +101,7 @@ describe('DesktopStartupManager', () => {
       setLoginItemSettings,
       execPath: 'C:\\Program Files\\Emerald Vortex\\Emerald Vortex.exe',
       isSmokeTest: false,
+      platform: 'win32',
     });
 
     const state = manager.getStartupState();
@@ -121,6 +122,7 @@ describe('DesktopStartupManager', () => {
       setLoginItemSettings,
       execPath: 'C:\\Program Files\\Emerald Vortex\\Emerald Vortex.exe',
       isSmokeTest: false,
+      platform: 'win32',
     });
 
     const enabledState = manager.setStartupEnabled(true);
@@ -138,11 +140,40 @@ describe('DesktopStartupManager', () => {
       setLoginItemSettings,
       execPath: 'C:\\Program Files\\Emerald Vortex\\Emerald Vortex.exe',
       isSmokeTest: false,
+      platform: 'win32',
     });
     expect(reloaded.getStartupState().openAtLogin).toBe(true);
 
     const disabledState = reloaded.setStartupEnabled(false);
     expect(disabledState.openAtLogin).toBe(false);
+  });
+
+  it('writes and removes XDG autostart desktop entry on Linux', () => {
+    const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'ev-startup-linux-data-'));
+    const xdgConfigHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ev-startup-linux-xdg-'));
+    tempDirs.push(userData, xdgConfigHome);
+    const setLoginItemSettings = vi.fn();
+
+    const manager = new DesktopStartupManager(userData, {
+      getLoginItemSettings: () => ({ openAtLogin: false }),
+      setLoginItemSettings,
+      execPath: '/opt/EmeraldVortex/emerald-vortex',
+      isSmokeTest: false,
+      platform: 'linux',
+      xdgConfigHome,
+    });
+
+    expect(manager.getStartupState()).toEqual({ openAtLogin: false, supported: true });
+
+    const enabled = manager.setStartupEnabled(true);
+    const desktopEntryPath = path.join(xdgConfigHome, 'autostart', 'emerald-vortex.desktop');
+    expect(enabled).toEqual({ openAtLogin: true, supported: true });
+    expect(fs.existsSync(desktopEntryPath)).toBe(true);
+    expect(setLoginItemSettings).not.toHaveBeenCalled();
+
+    const disabled = manager.setStartupEnabled(false);
+    expect(disabled).toEqual({ openAtLogin: false, supported: true });
+    expect(fs.existsSync(desktopEntryPath)).toBe(false);
   });
 
   it('recovers safely to disabled when preference file is corrupt', () => {
@@ -157,6 +188,7 @@ describe('DesktopStartupManager', () => {
       setLoginItemSettings: vi.fn(),
       execPath: 'C:\\EmeraldVortex.exe',
       isSmokeTest: true,
+      platform: 'win32',
     });
 
     expect(manager.getStartupState().openAtLogin).toBe(false);
@@ -209,14 +241,20 @@ describe('buildTrayMenuTemplate & resolveDesktopAssetPath', () => {
   });
 
   it('resolves packaged icon asset from first available search root', () => {
+    const missingRoot = path.join(path.sep, 'missing', 'build');
+    const resourcesRoot = path.join(path.sep, 'resources', 'build');
     const resolved = resolveDesktopAssetPath(
       'tray-icon.png',
-      ['C:\\missing\\build', 'C:\\resources\\build'],
+      [missingRoot, resourcesRoot],
       (candidate) => candidate.endsWith(path.join('resources', 'build', 'tray-icon.png'))
     );
-    expect(resolved).toBe(path.join('C:\\resources\\build', 'tray-icon.png'));
+    expect(resolved).toBe(path.join(resourcesRoot, 'tray-icon.png'));
 
-    const missing = resolveDesktopAssetPath('missing.ico', ['C:\\a', 'C:\\b'], () => false);
+    const missing = resolveDesktopAssetPath(
+      'missing.ico',
+      [path.join(path.sep, 'a'), path.join(path.sep, 'b')],
+      () => false
+    );
     expect(missing).toBeNull();
   });
 });
