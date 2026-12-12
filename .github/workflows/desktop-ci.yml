@@ -1,0 +1,104 @@
+name: Emerald Vortex Cross-Platform Desktop CI
+
+on:
+  push:
+    paths:
+      - "frontend/**"
+      - ".github/workflows/desktop-ci.yml"
+  pull_request:
+    paths:
+      - "frontend/**"
+      - ".github/workflows/desktop-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop-matrix:
+    name: Desktop Build, Tests & Packaging (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: frontend
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+            dist_cmd: npm run desktop:dist:win
+            artifact_pattern: |
+              frontend/release/*.exe
+              frontend/release/*.blockmap
+          - os: macos-latest
+            platform: mac
+            dist_cmd: npm run desktop:dist:mac
+            artifact_pattern: |
+              frontend/release/*.dmg
+              frontend/release/*.zip
+          - os: ubuntu-latest
+            platform: linux
+            dist_cmd: npm run desktop:dist:linux
+            artifact_pattern: |
+              frontend/release/*.AppImage
+              frontend/release/*.deb
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Electron desktop main and preload
+        run: npm run desktop:build
+
+      - name: Type-check and build frontend production bundle
+        run: npm run build
+
+      - name: Run Vitest unit and component tests
+        run: npx vitest run
+
+      - name: Run Electron smoke test (Windows & macOS)
+        if: matrix.platform != 'linux'
+        run: node ./node_modules/electron/cli.js dist-desktop/main.js --smoke-test
+
+      - name: Run Electron smoke test (Linux Xvfb)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          xvfb-run --auto-servernum node ./node_modules/electron/cli.js dist-desktop/main.js --smoke-test
+
+      - name: Install Playwright Chromium browser
+        run: |
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            npx playwright install --with-deps chromium
+          else
+            npx playwright install chromium
+          fi
+        shell: bash
+
+      - name: Run Playwright E2E and axe accessibility tests
+        run: npx playwright test
+
+      - name: Build unsigned desktop distribution packages (no publish)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: ${{ matrix.dist_cmd }}
+
+      - name: Upload packaged installers as CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: emerald-vortex-${{ matrix.platform }}
+          path: ${{ matrix.artifact_pattern }}
+          retention-days: 7
+          if-no-files-found: error

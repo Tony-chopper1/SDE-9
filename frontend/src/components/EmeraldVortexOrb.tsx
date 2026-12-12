@@ -28,6 +28,8 @@ export interface EmeraldVortexOrbProps {
   onToggleScreenContext?: () => void;
 }
 
+const VORTEX_PARTICLE_ANGLES = [12, 46, 84, 122, 158, 198, 232, 268, 304, 340];
+
 export const EmeraldVortexOrb: React.FC<EmeraldVortexOrbProps> = ({
   state,
   size = 'lg',
@@ -49,8 +51,8 @@ export const EmeraldVortexOrb: React.FC<EmeraldVortexOrbProps> = ({
 }) => {
   const clampedAmp = Math.max(0, Math.min(1, amplitude));
   const glowScale = useMemo(() => {
-    const base = state === 'recording' ? 1.05 : 1;
-    return Number((base + clampedAmp * 0.14).toFixed(3));
+    const base = state === 'recording' ? 1.06 : 1;
+    return Number((base + clampedAmp * 0.16).toFixed(3));
   }, [state, clampedAmp]);
 
   const orbStateClass = `vortex-state-${state}`;
@@ -63,7 +65,21 @@ export const EmeraldVortexOrb: React.FC<EmeraldVortexOrbProps> = ({
         aria-hidden="true"
         style={{ transform: `scale(${glowScale})` }}
       />
+      <div className="vortex-energy-halo-ring" aria-hidden="true" />
+      <div className="vortex-particles-layer" aria-hidden="true">
+        {VORTEX_PARTICLE_ANGLES.map((angle, idx) => (
+          <span
+            key={angle}
+            className={`vortex-particle particle-tier-${(idx % 3) + 1}`}
+            style={{
+              ['--particle-angle' as string]: `${angle}deg`,
+              ['--particle-delay' as string]: `${(idx * -0.45).toFixed(2)}s`,
+            }}
+          />
+        ))}
+      </div>
       <div className="vortex-obsidian-ring" aria-hidden="true">
+        <div className="vortex-inner-energy-rim" />
         <svg
           className="vortex-portal-svg"
           viewBox="0 0 120 120"
@@ -71,47 +87,98 @@ export const EmeraldVortexOrb: React.FC<EmeraldVortexOrbProps> = ({
           aria-hidden="true"
         >
           <defs>
-            <radialGradient id={`vortex-core-${size}`} cx="50%" cy="50%" r="50%">
-              <stop offset="0%" stopColor="var(--vortex-core-inner, #6ee7b7)" stopOpacity="0.95" />
-              <stop offset="45%" stopColor="var(--vortex-core-mid, #10b981)" stopOpacity="0.6" />
-              <stop offset="85%" stopColor="#042f2e" stopOpacity="0.88" />
-              <stop offset="100%" stopColor="#070a0f" stopOpacity="1" />
+            <radialGradient id={`vortex-core-${size}`} cx="50%" cy="50%" r="52%">
+              <stop offset="0%" stopColor="var(--vortex-core-inner, #a7f3d0)" stopOpacity="0.98" />
+              <stop offset="22%" stopColor="var(--vortex-core-mid, #10b981)" stopOpacity="0.82" />
+              <stop offset="56%" stopColor="#065f46" stopOpacity="0.68" />
+              <stop offset="84%" stopColor="#031a17" stopOpacity="0.95" />
+              <stop offset="100%" stopColor="#05080d" stopOpacity="1" />
             </radialGradient>
+            <linearGradient id={`vortex-plasma-${size}`} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="var(--vortex-core-inner, #a7f3d0)" stopOpacity="0.95" />
+              <stop offset="55%" stopColor="var(--vortex-color, #22c55e)" stopOpacity="0.88" />
+              <stop offset="100%" stopColor="var(--vortex-core-mid, #2dd4bf)" stopOpacity="0.15" />
+            </linearGradient>
+            <linearGradient id={`vortex-edge-${size}`} x1="100%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stopColor="var(--vortex-core-mid, #2dd4bf)" stopOpacity="0.9" />
+              <stop offset="65%" stopColor="var(--vortex-color, #22c55e)" stopOpacity="0.45" />
+              <stop offset="100%" stopColor="#042f2e" stopOpacity="0" />
+            </linearGradient>
           </defs>
-          <circle cx="60" cy="60" r="52" fill={`url(#vortex-core-${size})`} />
-          <path
-            className="vortex-swirl-arc arc-1"
-            d="M60 12 A48 48 0 0 1 106 68"
-            stroke="currentColor"
-            strokeWidth="2.4"
-            strokeLinecap="round"
-          />
-          <path
-            className="vortex-swirl-arc arc-2"
-            d="M22 36 A42 42 0 0 1 92 28"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            opacity="0.82"
-          />
-          <path
-            className="vortex-swirl-arc arc-3"
-            d="M96 86 A40 40 0 0 1 20 76"
-            stroke="currentColor"
-            strokeWidth="2.2"
-            strokeLinecap="round"
-            opacity="0.72"
-          />
-          <circle
-            cx="60"
-            cy="60"
-            r="22"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeDasharray="6 5"
-            opacity="0.75"
-          />
-          <circle cx="60" cy="60" r="9" fill="currentColor" opacity="0.9" />
+
+          {/* Deep Obsidian-Emerald Backdrop Sphere */}
+          <circle cx="60" cy="60" r="54" fill={`url(#vortex-core-${size})`} />
+
+          {/* Outer Swirling Vortex Arms */}
+          <g className="vortex-spiral-outer">
+            <path
+              d="M60 9 C89 9 111 32 109 61 C107 82 91 96 74 96"
+              stroke={`url(#vortex-plasma-${size})`}
+              strokeWidth="4.4"
+              strokeLinecap="round"
+            />
+            <path
+              d="M111 60 C111 89 88 111 59 109 C38 107 24 91 24 74"
+              stroke={`url(#vortex-edge-${size})`}
+              strokeWidth="3.8"
+              strokeLinecap="round"
+            />
+            <path
+              d="M60 111 C31 111 9 88 11 59 C13 38 29 24 46 24"
+              stroke={`url(#vortex-plasma-${size})`}
+              strokeWidth="4"
+              strokeLinecap="round"
+              opacity="0.86"
+            />
+            <path
+              d="M9 60 C9 31 32 9 61 11 C82 13 96 29 96 46"
+              stroke={`url(#vortex-edge-${size})`}
+              strokeWidth="3.2"
+              strokeLinecap="round"
+              opacity="0.8"
+            />
+          </g>
+
+          {/* Counter-Rotating Inner Holographic Filaments */}
+          <g className="vortex-spiral-inner">
+            <path
+              d="M60 22 C82 22 97 41 92 64 C88 79 75 88 61 88"
+              stroke="var(--vortex-core-inner, #a7f3d0)"
+              strokeWidth="2.3"
+              strokeLinecap="round"
+              opacity="0.88"
+            />
+            <path
+              d="M60 98 C38 98 23 79 28 56 C32 41 45 32 59 32"
+              stroke="var(--vortex-core-mid, #2dd4bf)"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              opacity="0.78"
+            />
+            <circle
+              cx="60"
+              cy="60"
+              r="28"
+              stroke="var(--vortex-core-inner, #6ee7b7)"
+              strokeWidth="1.2"
+              strokeDasharray="7 5"
+              opacity="0.65"
+            />
+          </g>
+
+          {/* Core Singularity & Luminous Center Flare */}
+          <g className="vortex-core-singularity">
+            <circle cx="60" cy="60" r="19" fill="#041513" opacity="0.68" />
+            <circle
+              cx="60"
+              cy="60"
+              r="14"
+              stroke="var(--vortex-core-inner, #a7f3d0)"
+              strokeWidth="1.5"
+              opacity="0.72"
+            />
+            <circle cx="60" cy="60" r="7.5" fill="var(--vortex-core-inner, #d1fae5)" opacity="0.96" />
+          </g>
         </svg>
       </div>
     </>

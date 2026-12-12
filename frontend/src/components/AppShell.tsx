@@ -16,6 +16,8 @@ export interface AppShellProps {
   onToggleScreenContext?: (enabled: boolean) => void;
   voiceReplyEnabled?: boolean;
   onToggleVoiceReply?: () => void;
+  startupEnabled?: boolean;
+  onToggleStartup?: (enabled: boolean) => void;
   onOpenMiniHud?: () => void;
 }
 
@@ -32,6 +34,8 @@ export const AppShell: React.FC<AppShellProps> = ({
   onToggleScreenContext,
   voiceReplyEnabled = false,
   onToggleVoiceReply,
+  startupEnabled = false,
+  onToggleStartup,
   onOpenMiniHud,
 }) => {
   return (
@@ -142,6 +146,33 @@ export const AppShell: React.FC<AppShellProps> = ({
                 </button>
               </div>
             )}
+            {onToggleStartup && (
+              <div className="permission-row">
+                <span className="permission-name">
+                  {typeof window !== 'undefined' &&
+                  window.desktopAPI?.platform &&
+                  window.desktopAPI.platform !== 'win32'
+                    ? 'System Startup'
+                    : 'Windows Startup'}
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={startupEnabled}
+                  className={`permission-toggle-pill ${startupEnabled ? 'is-on' : 'is-off'}`}
+                  aria-label={`Launch Emerald Vortex at ${
+                    typeof window !== 'undefined' &&
+                    window.desktopAPI?.platform &&
+                    window.desktopAPI.platform !== 'win32'
+                      ? 'system'
+                      : 'Windows'
+                  } startup: ${startupEnabled ? 'ON' : 'OFF'}`}
+                  onClick={() => onToggleStartup(!startupEnabled)}
+                >
+                  {startupEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            )}
           </div>
         </section>
 
@@ -226,6 +257,59 @@ export const AppShell: React.FC<AppShellProps> = ({
                 {serviceOnline ? 'SYSTEM READY' : 'OFFLINE'}
               </span>
             </div>
+
+            {typeof window !== 'undefined' && window.desktopAPI?.isDesktop && (
+              <div className="desktop-window-controls" role="group" aria-label="Desktop window controls">
+                <button
+                  type="button"
+                  className="desktop-win-btn"
+                  onClick={() => {
+                    if (onOpenMiniHud) {
+                      onOpenMiniHud();
+                    } else {
+                      void window.desktopAPI?.setWindowMode('mini');
+                    }
+                  }}
+                  aria-label="Minimize Studio to Mini-HUD"
+                  title="Minimize Studio to floating Mini-HUD"
+                >
+                  <span aria-hidden="true">—</span>
+                </button>
+                <button
+                  type="button"
+                  className="desktop-win-btn"
+                  onClick={() => {
+                    void window.desktopAPI?.hideWindow?.();
+                  }}
+                  aria-label="Hide to System Tray"
+                  title="Hide Emerald Vortex to Windows System Tray"
+                >
+                  <span aria-hidden="true">⌄</span>
+                </button>
+                <button
+                  type="button"
+                  className="desktop-win-btn win-close"
+                  onClick={() => {
+                    void window.desktopAPI?.closeWindow();
+                  }}
+                  aria-label="Close desktop window"
+                  title="Hide window to Windows System Tray"
+                >
+                  <span aria-hidden="true">×</span>
+                </button>
+                <button
+                  type="button"
+                  className="desktop-win-btn win-exit"
+                  onClick={() => {
+                    void window.desktopAPI?.exitApplication?.();
+                  }}
+                  aria-label="Exit Emerald Vortex"
+                  title="Exit Emerald Vortex completely"
+                >
+                  <span aria-hidden="true">⏻</span>
+                </button>
+              </div>
+            )}
           </div>
         </header>
 

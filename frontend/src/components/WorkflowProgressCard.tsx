@@ -169,7 +169,7 @@ export const WorkflowProgressCard: React.FC<WorkflowProgressCardProps> = ({
                 onClick={onTriggerDemoPlan}
                 aria-label="Load simulated demo workflow plan"
               >
-                Load Simulated Demo Plan
+                Load Simulated Demo Workflow Plan
               </button>
             </div>
           )}

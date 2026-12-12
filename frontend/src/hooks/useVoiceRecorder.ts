@@ -19,10 +19,15 @@ interface WindowWithSpeech extends Window {
 interface UseVoiceRecorderOptions {
   onSessionComplete?: (transcript: string) => void;
   onSegmentUpdate?: (segment: LiveTranscriptSegment) => void;
+  onAudioCaptured?: (audioBlob: Blob, mimeType: string) => void | Promise<void>;
+  preferBackendStt?: boolean;
 }
 
 export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
-  const { onSessionComplete, onSegmentUpdate } = options;
+  const { onSessionComplete, onSegmentUpdate, onAudioCaptured, preferBackendStt } = options;
+  const isDesktopRuntime =
+    typeof window !== 'undefined' && Boolean(window.desktopAPI?.isDesktop);
+  const shouldPreferBackendStt = preferBackendStt ?? isDesktopRuntime;
 
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
   const [liveTranscript, setLiveTranscript] = useState('');
@@ -49,6 +54,9 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
   const currentFullTranscriptRef = useRef('');
   const shouldSaveOnEndRef = useRef(false);
   const isPausedRef = useRef(false);
+  const activeStopResolverRef = useRef<(() => void) | null>(null);
+  const stopFinishedSyncRef = useRef(false);
+  const expectBackendAudioRef = useRef(false);
 
   // Segment and revision tracking
   const segmentRevisionRef = useRef(0);
@@ -189,14 +197,27 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
   }, [stopAmplitudeMeter]);
 
   // Helper to instantiate and start SpeechRecognition safely
-  const startSpeechRecognition = useCallback(() => {
-    const win = window as unknown as WindowWithSpeech;
-    const SpeechRecognitionClass = win.SpeechRecognition || win.webkitSpeechRecognition;
+  const startSpeechRecognition = useCallback(
+    (hasMediaRecorderFallback: boolean = false) => {
+      const win = window as unknown as WindowWithSpeech;
+      if (shouldPreferBackendStt) {
+        if (!hasMediaRecorderFallback || !onAudioCaptured) {
+          console.warn('[VoiceRecorder] MediaRecorder backend STT fallback unavailable in desktop mode.');
+          setErrorMessage('Audio recorder is unavailable in desktop mode. Please check microphone permissions.');
+        }
+        return;
+      }
 
-    if (!SpeechRecognitionClass) {
-      setErrorMessage('Speech recognition is not supported in this browser. Audio recording is still active.');
-      return;
-    }
+      const SpeechRecognitionClass = win.SpeechRecognition || win.webkitSpeechRecognition;
+
+      if (!SpeechRecognitionClass) {
+        if (!hasMediaRecorderFallback || !onAudioCaptured) {
+          setErrorMessage(
+            'Speech recognition is not supported in this browser. Audio recording is still active.'
+          );
+        }
+        return;
+      }
 
     const recognition = new SpeechRecognitionClass();
     recognition.lang = 'en-US';
@@ -302,7 +323,7 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
     } catch {
       // Ignore start error if already running
     }
-  }, [onSegmentUpdate, onSessionComplete]);
+  }, [onAudioCaptured, onSegmentUpdate, onSessionComplete, shouldPreferBackendStt]);
 
   const startRecording = useCallback(async () => {
     try {
@@ -330,6 +351,8 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
       startAmplitudeMeter(stream);
 
       // Initialize MediaRecorder
+      let recorderStarted = false;
+      expectBackendAudioRef.current = false;
       if (typeof MediaRecorder !== 'undefined') {
         const recorder = new MediaRecorder(stream);
         audioChunksRef.current = [];
@@ -340,17 +363,73 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
           }
         };
 
+        recorder.onerror = () => {
+          console.warn('[VoiceRecorder] MediaRecorder error event.');
+          setErrorMessage('Audio recording failed unexpectedly. Please check your microphone device.');
+        };
+
         recorder.onstop = () => {
-          cleanupStream();
+          const capturedChunks = audioChunksRef.current;
+          audioChunksRef.current = [];
+          const mime = recorder.mimeType || 'audio/webm';
+          const expectingAudio = expectBackendAudioRef.current;
+          expectBackendAudioRef.current = false;
+
+          const finishStop = () => {
+            cleanupStream();
+            stopFinishedSyncRef.current = true;
+            const resolveStop = activeStopResolverRef.current;
+            activeStopResolverRef.current = null;
+            resolveStop?.();
+          };
+
+          if (onAudioCaptured && capturedChunks.length > 0 && !isPausedRef.current) {
+            const audioBlob = new Blob(capturedChunks, { type: mime });
+            if (audioBlob.size > 0) {
+              try {
+                const captureResult = onAudioCaptured(audioBlob, mime);
+                if (
+                  captureResult &&
+                  typeof (captureResult as Promise<void>).then === 'function'
+                ) {
+                  void Promise.resolve(captureResult).then(finishStop, finishStop);
+                  return;
+                }
+                finishStop();
+                return;
+              } catch {
+                // Ensure stream cleanup and stop completion always run
+                setErrorMessage('Unable to process recorded audio. Please try again.');
+                finishStop();
+                return;
+              }
+            }
+          }
+
+          if (expectingAudio) {
+            console.warn('[VoiceRecorder] MediaRecorder stopped with zero captured audio chunks.');
+            setErrorMessage(
+              'No audio was captured from the microphone. Please check your microphone and try again.'
+            );
+          }
+
+          finishStop();
         };
 
         mediaRecorderRef.current = recorder;
-        recorder.start();
+        recorder.start(1000);
+        recorderStarted = true;
+        const win = window as unknown as WindowWithSpeech;
+        const hasBrowserSpeech = !shouldPreferBackendStt && Boolean(win.SpeechRecognition || win.webkitSpeechRecognition);
+        expectBackendAudioRef.current = Boolean(onAudioCaptured) && !hasBrowserSpeech;
+      } else {
+        mediaRecorderRef.current = null;
       }
 
       setRecordingState('recording');
-      startSpeechRecognition();
+      startSpeechRecognition(recorderStarted);
     } catch (err: unknown) {
+      expectBackendAudioRef.current = false;
       cleanupStream();
       setRecordingState('idle');
       const isDenied = err instanceof Error && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError');
@@ -364,7 +443,7 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
         : 'Unable to access microphone. Please verify permissions.';
       setErrorMessage(message);
     }
-  }, [cleanupStream, startAmplitudeMeter, startSpeechRecognition]);
+  }, [cleanupStream, onAudioCaptured, shouldPreferBackendStt, startAmplitudeMeter, startSpeechRecognition]);
 
   const pauseRecording = useCallback(() => {
     if (recordingState !== 'recording') return;
@@ -407,10 +486,10 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
     }
 
     // Restart SpeechRecognition
-    startSpeechRecognition();
+    startSpeechRecognition(Boolean(mediaRecorderRef.current));
   }, [recordingState, startAmplitudeMeter, startSpeechRecognition]);
 
-  const stopRecording = useCallback(() => {
+  const stopRecording = useCallback((): Promise<void> | undefined => {
     isPausedRef.current = false;
     const recognition = recognitionRef.current;
     if (recognition) {
@@ -427,15 +506,96 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
       onSessionComplete(currentFullTranscriptRef.current);
     }
 
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
+    let pendingStopPromise: Promise<void> | undefined;
+    const activeRecorder = mediaRecorderRef.current;
+    if (activeRecorder && activeRecorder.state !== 'inactive') {
+      if (activeStopResolverRef.current) {
+        activeStopResolverRef.current();
+      }
+      stopFinishedSyncRef.current = false;
+      let resolveStop!: () => void;
+      const stopPromise = new Promise<void>((resolve) => {
+        resolveStop = resolve;
+      });
+      activeStopResolverRef.current = resolveStop;
+
+      try {
+        activeRecorder.stop();
+      } catch {
+        console.warn('[VoiceRecorder] MediaRecorder.stop() threw unexpectedly.');
+        if (expectBackendAudioRef.current) {
+          expectBackendAudioRef.current = false;
+          setErrorMessage('Failed to stop audio recorder cleanly. Please try again.');
+        }
+        cleanupStream();
+        stopFinishedSyncRef.current = true;
+        if (activeStopResolverRef.current === resolveStop) {
+          activeStopResolverRef.current = null;
+        }
+        resolveStop();
+      }
+
+      if (!stopFinishedSyncRef.current) {
+        pendingStopPromise = stopPromise;
+      } else if (activeStopResolverRef.current === resolveStop) {
+        activeStopResolverRef.current = null;
+      }
     } else {
-      cleanupStream();
+      const expectingAudio = expectBackendAudioRef.current;
+      expectBackendAudioRef.current = false;
+      const bufferedChunks = audioChunksRef.current;
+      audioChunksRef.current = [];
+
+      if (expectingAudio && activeRecorder && onAudioCaptured && bufferedChunks.length > 0) {
+        const mime = activeRecorder.mimeType || 'audio/webm';
+        const audioBlob = new Blob(bufferedChunks, { type: mime });
+        if (audioBlob.size > 0) {
+          let resolveStop!: () => void;
+          const stopPromise = new Promise<void>((resolve) => {
+            resolveStop = resolve;
+          });
+          let finishedSync = false;
+          const finishInactiveFlush = () => {
+            finishedSync = true;
+            cleanupStream();
+            resolveStop();
+          };
+          try {
+            const captureResult = onAudioCaptured(audioBlob, mime);
+            if (captureResult && typeof (captureResult as Promise<void>).then === 'function') {
+              void Promise.resolve(captureResult).then(finishInactiveFlush, finishInactiveFlush);
+              if (!finishedSync) {
+                pendingStopPromise = stopPromise;
+              }
+            } else {
+              finishInactiveFlush();
+            }
+          } catch {
+            setErrorMessage('Unable to process recorded audio. Please try again.');
+            finishInactiveFlush();
+          }
+        } else {
+          console.warn('[VoiceRecorder] MediaRecorder became inactive with an empty audio buffer.');
+          setErrorMessage(
+            'Audio recorder stopped unexpectedly before capturing speech. Please try again.'
+          );
+          cleanupStream();
+        }
+      } else {
+        if (expectingAudio) {
+          console.warn('[VoiceRecorder] MediaRecorder became unexpectedly inactive with no captured audio.');
+          setErrorMessage(
+            'Audio recorder stopped unexpectedly before capturing speech. Please try again.'
+          );
+        }
+        cleanupStream();
+      }
     }
 
     setRecordingState('idle');
     setCurrentSegment(null);
     setLiveRevision(0);
+    return pendingStopPromise;
   }, [cleanupStream, onSessionComplete]);
 
   // Cleanup on unmount
@@ -449,6 +609,12 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
           // ignore cleanup abort errors
         }
       }
+      expectBackendAudioRef.current = false;
+      audioChunksRef.current = [];
+      if (activeStopResolverRef.current) {
+        activeStopResolverRef.current();
+        activeStopResolverRef.current = null;
+      }
       cleanupStream();
     };
   }, [cleanupStream]);
@@ -458,6 +624,7 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
     isPaused,
     recordingState,
     liveTranscript,
+    setLiveTranscript,
     liveRevision,
     currentSegment,
     errorMessage,

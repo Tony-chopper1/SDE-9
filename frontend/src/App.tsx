@@ -6,14 +6,30 @@ import { SessionHistory } from './components/SessionHistory';
 import { ContextSourcePanel } from './components/ContextSourcePanel';
 import { WorkflowProgressCard } from './components/WorkflowProgressCard';
 import { ApprovalDialog } from './components/ApprovalDialog';
+import { ActionApprovalPanel } from './components/ActionApprovalPanel';
 import { MiniHudOverlay } from './components/MiniHudOverlay';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
+  ContextSubmissionData,
   TranscriptSegment,
   TypedVoicebotClient,
   EventStreamStatus,
   EventEnvelope,
+  WindowContextData,
 } from './api_client';
+import {
+  ActionStepExecutionStatus,
+  DesktopActionSequence,
+  DesktopApprovalProof,
+  DesktopContextSnapshot,
+  ExternalWindowInfo,
+  SequenceExecutionState,
+} from './types/desktop';
+import {
+  finalizeSequenceWithTarget,
+  ParsedDesktopCommandPlan,
+  parseUserDesktopCommand,
+} from './utils/actionProposal';
 import { RecordingSession } from './types/speech';
 import {
   ActionPlan,
@@ -27,6 +43,28 @@ import { EngineStatusData } from './components/EngineStatusPanel';
 
 const STORAGE_KEY = 'academia-voice-history';
 const LEGACY_STORAGE_KEY = 'echo-recording-history';
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  if (typeof FileReader !== 'undefined') {
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const commaIdx = result.indexOf(',');
+        resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+      };
+      reader.onerror = () => reject(new Error('Failed to read audio blob'));
+      reader.readAsDataURL(blob);
+    });
+  }
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
 
 export const AppContent: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'studio' | 'transcripts' | 'history'>('studio');
@@ -68,14 +106,136 @@ export const AppContent: React.FC = () => {
   const backendSessionIdRef = useRef<string | null>(null);
   const isDemoPlanRef = useRef<boolean>(false);
 
-  // Week 4: Dual-Mode Emerald Vortex HUD, Pipeline Command & Speech Barge-In State
-  const [hudMode, setHudMode] = useState<'studio' | 'mini'>('studio');
+  // Week 4 & Desktop Phase 2: Dual-Mode Emerald Vortex HUD, Desktop IPC, Pipeline & Speech Barge-In State
+  const isDesktopApp =
+    typeof window !== 'undefined' && Boolean(window.desktopAPI?.isDesktop);
+  const [hudMode, setHudMode] = useState<'studio' | 'mini'>(() =>
+    isDesktopApp ? 'mini' : 'studio'
+  );
   const [assistantReply, setAssistantReply] = useState<string | null>(null);
   const [isSubmittingCommand, setIsSubmittingCommand] = useState<boolean>(false);
   const [voiceReplyEnabled, setVoiceReplyEnabled] = useState<boolean>(false);
+  const [startupEnabled, setStartupEnabled] = useState<boolean>(false);
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const [auditSummary, setAuditSummary] = useState<WorkflowAuditSummary | null>(null);
   const [isAuditLoading, setIsAuditLoading] = useState<boolean>(false);
+
+  // Phase 4: Real Desktop Intelligence state (strictly gated by isScreenContextEnabled)
+  const [liveExternalWindow, setLiveExternalWindow] = useState<ExternalWindowInfo | null>(null);
+  const [liveDesktopSnapshot, setLiveDesktopSnapshot] = useState<DesktopContextSnapshot | null>(null);
+  const [lastContextAnalysis, setLastContextAnalysis] = useState<ContextSubmissionData | null>(null);
+  const [lastCommandText, setLastCommandText] = useState<string>('');
+  const webSpeechCapturedRef = useRef<boolean>(false);
+  const isScreenContextEnabledRef = useRef<boolean>(false);
+  const pendingSessionInitRef = useRef<Promise<string | null> | null>(null);
+  const suppressedSseTurnTextRef = useRef<string | null>(null);
+  const isSttUploadInFlightRef = useRef<boolean>(false);
+  const sseSttTextsDuringUploadRef = useRef<Set<string>>(new Set());
+  const segmentSeqRef = useRef<number>(0);
+  const segmentsLengthRef = useRef<number>(1);
+  const recordingHistoryRef = useRef<RecordingSession[]>([]);
+  const setErrorMessageRef = useRef<(message: string) => void>(() => {});
+  const setLiveTranscriptRef = useRef<(transcript: string) => void>(() => {});
+
+  // Phase 5: Controlled Desktop Action Sequence Approval & Emergency Stop State
+  const [pendingDesktopSequence, setPendingDesktopSequence] =
+    useState<DesktopActionSequence | null>(null);
+  const [desktopActionState, setDesktopActionState] = useState<SequenceExecutionState>('idle');
+  const [desktopStepStatuses, setDesktopStepStatuses] = useState<
+    Record<string, ActionStepExecutionStatus>
+  >({});
+  const [desktopActionMessage, setDesktopActionMessage] = useState<string | null>(null);
+  const [desktopVerifiedApp, setDesktopVerifiedApp] = useState<string | null>(null);
+  const [pendingTargetCandidates, setPendingTargetCandidates] = useState<ExternalWindowInfo[] | null>(null);
+  const [pendingCommandPlan, setPendingCommandPlan] = useState<ParsedDesktopCommandPlan | null>(null);
+  const [requestedTargetAppName, setRequestedTargetAppName] = useState<string | null>(null);
+  const desktopCancelRef = useRef<boolean>(false);
+  const desktopEmergencyStopRef = useRef<boolean>(false);
+
+  const switchHudMode = useCallback(
+    (nextMode: 'studio' | 'mini') => {
+      setHudMode(nextMode);
+      if (typeof window !== 'undefined' && window.desktopAPI?.isDesktop) {
+        void window.desktopAPI.setWindowMode(nextMode);
+      }
+    },
+    []
+  );
+
+  // Sync transparent desktop body classes & Electron global shortcut/mode listeners
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.body.classList.toggle('desktop-mini-mode', isDesktopApp && hudMode === 'mini');
+      document.body.classList.toggle('desktop-studio-mode', isDesktopApp && hudMode === 'studio');
+    }
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.body.classList.remove('desktop-mini-mode', 'desktop-studio-mode');
+      }
+    };
+  }, [isDesktopApp, hudMode]);
+
+  useEffect(() => {
+    const api = typeof window !== 'undefined' ? window.desktopAPI : undefined;
+    if (!api?.isDesktop) return;
+
+    const unsubShortcut = api.onActivateShortcut(() => {
+      const promptEl = document.querySelector<HTMLInputElement>(
+        '.mini-hud-prompt-input, .studio-command-input'
+      );
+      promptEl?.focus();
+    });
+
+    const unsubMode = api.onWindowModeChanged((mode) => {
+      setHudMode(mode);
+    });
+
+    const unsubActionProgress = api.onActionProgress?.((progress) => {
+      setDesktopActionState(progress.sequenceState);
+      setDesktopStepStatuses((prev) => ({
+        ...prev,
+        [progress.stepId]: progress.status,
+      }));
+      setDesktopActionMessage(progress.message);
+      if (progress.currentAppName) {
+        setDesktopVerifiedApp(progress.currentAppName);
+      }
+    });
+
+    const unsubEmergencyStop = api.onEmergencyStopTriggered?.(() => {
+      desktopEmergencyStopRef.current = true;
+      desktopCancelRef.current = true;
+      setDesktopActionState('emergency_stopped');
+      setDesktopActionMessage('Emergency Stop hotkey triggered (Ctrl+Shift+X).');
+    });
+
+    void api.getStartupSetting?.().then((state) => {
+      if (state) setStartupEnabled(Boolean(state.openAtLogin));
+    });
+
+    const unsubStartup = api.onStartupChanged?.((state) => {
+      setStartupEnabled(Boolean(state.openAtLogin));
+    });
+
+    return () => {
+      unsubShortcut();
+      unsubMode();
+      unsubActionProgress?.();
+      unsubEmergencyStop?.();
+      unsubStartup?.();
+    };
+  }, []);
+
+  const handleToggleStartup = useCallback(async (enabled: boolean) => {
+    const api = typeof window !== 'undefined' ? window.desktopAPI : undefined;
+    if (!api?.setStartupSetting) return;
+    try {
+      const updated = await api.setStartupSetting(enabled);
+      setStartupEnabled(Boolean(updated.openAtLogin));
+    } catch {
+      // Preserve current persisted state if toggle IPC fails
+    }
+  }, []);
 
   useEffect(() => {
     activePlanRef.current = activePlan;
@@ -88,6 +248,37 @@ export const AppContent: React.FC = () => {
   useEffect(() => {
     isDemoPlanRef.current = isDemoPlan;
   }, [isDemoPlan]);
+
+  useEffect(() => {
+    isScreenContextEnabledRef.current = isScreenContextEnabled;
+    const api = typeof window !== 'undefined' ? window.desktopAPI : undefined;
+
+    if (!isScreenContextEnabled) {
+      // Clear any cached screen/window context immediately upon revocation
+      setLiveExternalWindow(null);
+      setLiveDesktopSnapshot(null);
+      if (api?.setScreenContextEnabled) {
+        void api.setScreenContextEnabled(false).catch(() => {});
+      }
+      if (backendSessionIdRef.current) {
+        const client = new TypedVoicebotClient();
+        void client.revokeContext(backendSessionIdRef.current).catch(() => {});
+      }
+      return;
+    }
+
+    if (api?.setScreenContextEnabled) {
+      void api
+        .setScreenContextEnabled(true)
+        .then(() => api.getActiveExternalWindow?.())
+        .then((winInfo) => {
+          if (winInfo && isScreenContextEnabledRef.current) {
+            setLiveExternalWindow(winInfo);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [isScreenContextEnabled]);
 
   // Query backend health to retrieve actual engine name, measured round-trip latency, and mock mode
   useEffect(() => {
@@ -171,11 +362,19 @@ export const AppContent: React.FC = () => {
     }
   }, []);
 
+  const handleSubmitCommandRef = useRef<
+    (commandText: string, options?: { skipTranscriptAppend?: boolean }) => Promise<void>
+  >(async () => {});
+
   // Handle completed voice session
   const handleSessionComplete = useCallback(
     (completedTranscript: string) => {
       const clean = completedTranscript.trim();
-      if (!clean) return;
+      if (!clean) {
+        webSpeechCapturedRef.current = false;
+        return;
+      }
+      webSpeechCapturedRef.current = true;
 
       const newSession: RecordingSession = {
         id: `session-${Date.now()}`,
@@ -202,11 +401,130 @@ export const AppContent: React.FC = () => {
     [persistHistory, recordingHistory, segments.length]
   );
 
+  // Phase 4: MediaRecorder -> Backend STT transcription fallback/upload for Electron
+  const handleAudioCaptured = useCallback(
+    async (audioBlob: Blob, mimeType: string) => {
+      if (webSpeechCapturedRef.current) {
+        webSpeechCapturedRef.current = false;
+        return;
+      }
+
+      setErrorMessageRef.current('');
+      setIsSubmittingCommand(true);
+      setAssistantReply('Transcribing recorded audio...');
+
+      try {
+        let activeSessionId = backendSessionIdRef.current;
+        if (!activeSessionId && pendingSessionInitRef.current) {
+          activeSessionId = await pendingSessionInitRef.current;
+        }
+
+        const safeMimeType = mimeType || 'audio/webm';
+        console.info('[VoiceCapture] Recording stopped; preparing audio for STT.', {
+          byteLength: audioBlob.size,
+          mimeType: safeMimeType,
+          hasSessionId: Boolean(activeSessionId),
+        });
+
+        const audioBase64 = await blobToBase64(audioBlob);
+        if (!audioBase64) {
+          console.warn('[VoiceCapture] Recorded audio was empty after Base64 encoding.');
+          const emptyMsg = 'Recorded audio was empty. Please check your microphone and try again.';
+          setErrorMessageRef.current(emptyMsg);
+          setAssistantReply(emptyMsg);
+          return;
+        }
+
+        const client = new TypedVoicebotClient();
+        isSttUploadInFlightRef.current = true;
+        sseSttTextsDuringUploadRef.current.clear();
+        suppressedSseTurnTextRef.current = null;
+        const sttRes = await client
+          .transcribeAudio({
+            session_id: activeSessionId || undefined,
+            audio_base64: audioBase64,
+            mime_type: safeMimeType,
+          })
+          .finally(() => {
+            isSttUploadInFlightRef.current = false;
+          });
+
+        const recognized = sttRes.data?.text?.trim();
+        console.info('[VoiceCapture] STT response received.', {
+          provider: sttRes.data?.provider ?? 'unknown',
+          mockMode: Boolean(sttRes.data?.mock_mode),
+          hasText: Boolean(recognized && recognized !== 'No speech detected'),
+        });
+
+        if (!recognized || recognized === 'No speech detected') {
+          sseSttTextsDuringUploadRef.current.clear();
+          const noSpeechMsg = 'No speech was detected in the captured audio. Please try speaking again.';
+          setErrorMessageRef.current(noSpeechMsg);
+          setAssistantReply(noSpeechMsg);
+          return;
+        }
+
+        if (activeSessionId) {
+          suppressedSseTurnTextRef.current = recognized;
+        }
+        const alreadyAddedViaSse = sseSttTextsDuringUploadRef.current.delete(recognized);
+        sseSttTextsDuringUploadRef.current.clear();
+
+        if (!alreadyAddedViaSse) {
+          const firstBackendSeg = sttRes.data?.segments?.[0];
+          const baseStart = Math.max(0, segmentsLengthRef.current * 2);
+          const backendStart =
+            typeof firstBackendSeg?.start_time === 'number' && firstBackendSeg.start_time > 0
+              ? firstBackendSeg.start_time
+              : baseStart;
+          const backendEnd =
+            typeof firstBackendSeg?.end_time === 'number' && firstBackendSeg.end_time > backendStart
+              ? firstBackendSeg.end_time
+              : backendStart + Math.max(2, Math.ceil(recognized.length / 15));
+
+          const sttSegment: TranscriptSegment = {
+            id: `stt-seg-${Date.now()}-${++segmentSeqRef.current}`,
+            text: recognized,
+            confidence: firstBackendSeg?.confidence ?? sttRes.data?.confidence ?? 0.94,
+            start_time: backendStart,
+            end_time: backendEnd,
+            is_final: true,
+            revision: 1,
+          };
+          setSegments((prev) => [...prev, sttSegment]);
+        }
+        setLiveTranscriptRef.current(recognized);
+
+        const newSession: RecordingSession = {
+          id: `session-${Date.now()}-${segmentSeqRef.current}`,
+          date: new Date().toLocaleString(),
+          transcript: recognized,
+        };
+        persistHistory([newSession, ...recordingHistoryRef.current]);
+
+        await handleSubmitCommandRef.current(recognized, { skipTranscriptAppend: true });
+      } catch (err: unknown) {
+        const detail =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to reach backend speech-to-text service.';
+        console.warn('[VoiceCapture] STT request failed:', detail);
+        const msg = `Speech transcription error: ${detail}`;
+        setErrorMessageRef.current(msg);
+        setAssistantReply(msg);
+      } finally {
+        setIsSubmittingCommand(false);
+      }
+    },
+    [persistHistory]
+  );
+
   const {
     isRecording,
     isPaused,
     recordingState,
     liveTranscript,
+    setLiveTranscript,
     liveRevision,
     currentSegment,
     errorMessage,
@@ -219,7 +537,22 @@ export const AppContent: React.FC = () => {
     resumeRecording,
   } = useVoiceRecorder({
     onSessionComplete: handleSessionComplete,
+    onAudioCaptured: handleAudioCaptured,
+    preferBackendStt: isDesktopApp,
   });
+
+  useEffect(() => {
+    setErrorMessageRef.current = setErrorMessage;
+    setLiveTranscriptRef.current = setLiveTranscript;
+  }, [setErrorMessage, setLiveTranscript]);
+
+  useEffect(() => {
+    recordingHistoryRef.current = recordingHistory;
+  }, [recordingHistory]);
+
+  useEffect(() => {
+    segmentsLengthRef.current = segments.length;
+  }, [segments.length]);
 
   // Stop speechSynthesis immediately (Barge-In)
   const stopSpeaking = useCallback(() => {
@@ -272,25 +605,30 @@ export const AppContent: React.FC = () => {
   }, [recordingHistory, selectedSessionId]);
 
   // Week 3: Connect to backend session and SSE event stream when voice capture starts
-  const initBackendSessionAndStream = useCallback(async () => {
+  const initBackendSessionAndStream = useCallback(async (): Promise<string | null> => {
     setStreamStatus('Connecting');
-    try {
-      const client = new TypedVoicebotClient();
-      const res = await client.createSession();
-      if (res.success && res.data?.session_id) {
-        const sid = res.data.session_id;
-        setBackendSessionId(sid);
-        setBackendSessionStatus(res.data.status || 'created');
+    suppressedSseTurnTextRef.current = null;
 
-        if (streamCleanupRef.current) {
-          streamCleanupRef.current();
-        }
+    let initPromise: Promise<string | null> | null = null;
+    initPromise = (async (): Promise<string | null> => {
+      try {
+        const client = new TypedVoicebotClient();
+        const res = await client.createSession();
+        if (res.success && res.data?.session_id) {
+          const sid = res.data.session_id;
+          setBackendSessionId(sid);
+          backendSessionIdRef.current = sid;
+          setBackendSessionStatus(res.data.status || 'created');
 
-        const cleanup = client.subscribeToSessionEvents(sid, {
-          onStatusChange: (status) => {
-            setStreamStatus(status);
-          },
-          onEvent: (event: EventEnvelope) => {
+          if (streamCleanupRef.current) {
+            streamCleanupRef.current();
+          }
+
+          const cleanup = client.subscribeToSessionEvents(sid, {
+            onStatusChange: (status) => {
+              setStreamStatus(status);
+            },
+            onEvent: (event: EventEnvelope) => {
             if (event.event_type === 'session.status' && event.payload?.status) {
               setBackendSessionStatus(String(event.payload.status));
             } else if (
@@ -327,15 +665,35 @@ export const AppContent: React.FC = () => {
                     : [];
 
               if (incomingList.length > 0) {
+                const suppressedText = suppressedSseTurnTextRef.current;
+                if (
+                  suppressedText &&
+                  incomingList.every((item) => item.text.trim() === suppressedText)
+                ) {
+                  return;
+                }
+                if (isSttUploadInFlightRef.current && event.event_type === 'transcript.final') {
+                  incomingList.forEach((item) => {
+                    const cleanItem = item.text.trim();
+                    if (cleanItem) {
+                      sseSttTextsDuringUploadRef.current.add(cleanItem);
+                    }
+                  });
+                }
                 setSegments((prev) => {
                   const next = [...prev];
                   for (const item of incomingList) {
-                    const idx = next.findIndex((existing) => existing.id === item.id);
+                    const resolvedId =
+                      event.event_type === 'transcript.final' && item.id && event.event_id
+                        ? `${item.id}-${event.event_id}`
+                        : item.id;
+                    const idx = next.findIndex((existing) => existing.id === resolvedId);
                     if (idx >= 0) {
-                      next[idx] = { ...next[idx], ...item };
+                      next[idx] = { ...next[idx], ...item, id: resolvedId };
                     } else {
                       next.push({
                         ...item,
+                        id: resolvedId || `sse-seg-${Date.now()}-${++segmentSeqRef.current}`,
                         start_time:
                           typeof item.start_time === 'number' && item.start_time > 0
                             ? item.start_time
@@ -536,14 +894,25 @@ export const AppContent: React.FC = () => {
             setStreamStatus('Error');
           },
         });
-        streamCleanupRef.current = cleanup;
-      } else {
+          streamCleanupRef.current = cleanup;
+          return sid;
+        } else {
+          setStreamStatus('Error');
+          return null;
+        }
+      } catch {
+        // Gracefully handle session creation failure without breaking voice recording
         setStreamStatus('Error');
+        return null;
+      } finally {
+        if (pendingSessionInitRef.current === initPromise) {
+          pendingSessionInitRef.current = null;
+        }
       }
-    } catch {
-      // Gracefully handle session creation failure without breaking voice recording
-      setStreamStatus('Error');
-    }
+    })();
+
+    pendingSessionInitRef.current = initPromise;
+    return initPromise;
   }, []);
 
   // Demo workflow fixture for testing in mock mode (strictly badged as simulated)
@@ -700,24 +1069,27 @@ export const AppContent: React.FC = () => {
     }
   }, []);
 
-  // Week 4: Direct Pipeline Command Submission (Studio & Mini-HUD)
+  // Week 4 & Phase 4: Context-Aware / Pipeline Command Submission (Studio & Mini-HUD)
   const handleSubmitCommand = useCallback(
-    async (commandText: string) => {
+    async (commandText: string, options?: { skipTranscriptAppend?: boolean }) => {
       const clean = commandText.trim();
       if (!clean) return;
       stopSpeaking();
       setIsSubmittingCommand(true);
+      setLastCommandText(clean);
 
-      const userSegment: TranscriptSegment = {
-        id: `cmd-seg-${Date.now()}`,
-        text: clean,
-        confidence: 0.99,
-        start_time: segments.length * 2,
-        end_time: segments.length * 2 + Math.max(1, Math.ceil(clean.length / 15)),
-        is_final: true,
-        revision: 1,
-      };
-      setSegments((prev) => [...prev, userSegment]);
+      if (!options?.skipTranscriptAppend) {
+        const userSegment: TranscriptSegment = {
+          id: `cmd-seg-${Date.now()}`,
+          text: clean,
+          confidence: 0.99,
+          start_time: segments.length * 2,
+          end_time: segments.length * 2 + Math.max(1, Math.ceil(clean.length / 15)),
+          is_final: true,
+          revision: 1,
+        };
+        setSegments((prev) => [...prev, userSegment]);
+      }
 
       try {
         const client = new TypedVoicebotClient();
@@ -731,7 +1103,180 @@ export const AppContent: React.FC = () => {
           }
         }
 
+        // Phase 5: Explicit target-window resolution (never fall back to generic 'Active Application')
+        const parsedPlan = parseUserDesktopCommand(clean);
+        if (parsedPlan) {
+          setPendingDesktopSequence(null);
+          setPendingTargetCandidates(null);
+          setPendingCommandPlan(null);
+          setRequestedTargetAppName(parsedPlan.explicitTargetApp);
+
+          const desktopApi = typeof window !== 'undefined' ? window.desktopAPI : undefined;
+          let resolvedTarget: ExternalWindowInfo | null = null;
+
+          if (parsedPlan.explicitTargetApp) {
+            if (desktopApi?.findTargetWindows) {
+              let matches: ExternalWindowInfo[] = [];
+              try {
+                matches = await desktopApi.findTargetWindows(parsedPlan.explicitTargetApp);
+              } catch (lookupErr: unknown) {
+                const reasonMsg =
+                  lookupErr instanceof Error && lookupErr.message
+                    ? lookupErr.message
+                    : `Unable to detect open windows for ${parsedPlan.explicitTargetApp}. Check OS Accessibility/display permissions and try again.`;
+                setDesktopActionState('idle');
+                setDesktopActionMessage(reasonMsg);
+                setAssistantReply(reasonMsg);
+                speakAssistantReply(reasonMsg);
+                return;
+              }
+              if (matches.length === 0) {
+                let notOpenMsg = `${parsedPlan.explicitTargetApp} is not currently running or has no open window. Please open ${parsedPlan.explicitTargetApp} first and try again.`;
+                if (desktopApi.getPermissionsStatus) {
+                  try {
+                    const perms = await desktopApi.getPermissionsStatus();
+                    if (!perms.automationSupported && perms.notes) {
+                      notOpenMsg = perms.notes;
+                    }
+                  } catch {
+                    // Preserve standard message if permissions query fails
+                  }
+                }
+                setDesktopActionState('idle');
+                setDesktopActionMessage(notOpenMsg);
+                setAssistantReply(notOpenMsg);
+                speakAssistantReply(notOpenMsg);
+                return;
+              }
+              if (matches.length > 1) {
+                setPendingCommandPlan(parsedPlan);
+                setPendingTargetCandidates(matches);
+                setDesktopActionState('idle');
+                const pickMsg = `Found ${matches.length} open ${parsedPlan.explicitTargetApp} windows. Select the exact target window before approving.`;
+                setDesktopActionMessage(pickMsg);
+                setAssistantReply(pickMsg);
+                speakAssistantReply(pickMsg);
+                return;
+              }
+              resolvedTarget = matches[0];
+            } else {
+              resolvedTarget = {
+                available: true,
+                appName: parsedPlan.explicitTargetApp,
+                processName: parsedPlan.explicitTargetApp.toLowerCase(),
+                windowTitle: `${parsedPlan.explicitTargetApp} (Browser Preview)`,
+                appType: 'other',
+              };
+            }
+          } else {
+            const candidate =
+              liveExternalWindow?.available
+                ? liveExternalWindow
+                : desktopApi?.getActiveExternalWindow
+                  ? await desktopApi.getActiveExternalWindow()
+                  : null;
+            if (!candidate || !candidate.available) {
+              const needAppMsg =
+                candidate?.unavailableReason ||
+                "Could not verify a specific target window. Include the app name (e.g., 'Type Hello World in Notepad') or enable Screen Context.";
+              setDesktopActionState('idle');
+              setDesktopActionMessage(needAppMsg);
+              setAssistantReply(needAppMsg);
+              speakAssistantReply(needAppMsg);
+              return;
+            }
+            resolvedTarget = candidate;
+          }
+
+          const proposedDesktopSeq = finalizeSequenceWithTarget(parsedPlan, resolvedTarget);
+          const initStatuses: Record<string, ActionStepExecutionStatus> = {};
+          proposedDesktopSeq.steps.forEach((step) => {
+            initStatuses[step.stepId] = 'pending';
+          });
+          desktopCancelRef.current = false;
+          desktopEmergencyStopRef.current = false;
+          setPendingDesktopSequence(proposedDesktopSeq);
+          setDesktopStepStatuses(initStatuses);
+          setDesktopActionState('awaiting_approval');
+          setDesktopVerifiedApp(proposedDesktopSeq.targetWindow.appName);
+          setDesktopActionMessage(
+            `Approval required for ${proposedDesktopSeq.steps.length} step(s) targeting ${proposedDesktopSeq.targetWindow.appName} — "${proposedDesktopSeq.targetWindow.windowTitle}".`
+          );
+          const gateMsg = `Prepared ${proposedDesktopSeq.steps.length}-step controlled action for ${proposedDesktopSeq.targetWindow.appName} (${proposedDesktopSeq.targetWindow.windowTitle}). Review and approve before execution.`;
+          setAssistantReply(gateMsg);
+          speakAssistantReply(gateMsg);
+          return;
+        }
+
+        // Phase 4: When Screen Context is explicitly ON, capture active window + screenshot and call POST /api/v1/context
+        if (isScreenContextEnabledRef.current) {
+          let activeWindowPayload: WindowContextData = {
+            app_name: liveExternalWindow?.appName || 'Active Desktop',
+            window_title: liveExternalWindow?.windowTitle || 'Workspace',
+            app_type: liveExternalWindow?.appType || 'other',
+          };
+          let screenshotB64: string | undefined;
+          let screenshotMime: 'image/jpeg' | undefined;
+
+          const desktopApi = typeof window !== 'undefined' ? window.desktopAPI : undefined;
+          if (desktopApi?.captureDesktopContext) {
+            try {
+              const snapshot = await desktopApi.captureDesktopContext({ includeScreenshot: true });
+              if (snapshot.permissionGranted) {
+                setLiveExternalWindow(snapshot.activeWindow);
+                setLiveDesktopSnapshot(snapshot);
+                activeWindowPayload = {
+                  app_name: snapshot.activeWindow.appName,
+                  window_title: snapshot.activeWindow.windowTitle,
+                  app_type: snapshot.activeWindow.appType,
+                };
+                if (snapshot.screenshot) {
+                  screenshotB64 = snapshot.screenshot.imageBase64;
+                  screenshotMime = snapshot.screenshot.mimeType;
+                }
+              }
+            } catch {
+              // Proceed gracefully with active window metadata or explicit uncertainty if capture blocked
+            }
+          }
+
+          if (sid) {
+            const historyPayload = segments.slice(-6).map((seg) => ({
+              role: 'user' as const,
+              content: seg.text,
+            }));
+            const ctxRes = await client.submitContext({
+              session_id: sid,
+              user_question: clean,
+              application: activeWindowPayload.app_name,
+              window_title: activeWindowPayload.window_title,
+              active_application: activeWindowPayload,
+              screenshot_base64: screenshotB64,
+              screenshot_mime_type: screenshotMime,
+              screenshot_consent_granted: true,
+              conversation_context: historyPayload,
+            });
+
+            if (ctxRes.data) {
+              setLastContextAnalysis(ctxRes.data);
+              const reply =
+                ctxRes.data.explanation ||
+                ctxRes.data.screen_understanding ||
+                ctxRes.data.relevant_context ||
+                'Desktop context analyzed.';
+              setAssistantReply(reply);
+              speakAssistantReply(reply);
+            }
+          } else {
+            const demoReply = `[Demo Mode] Analyzed "${clean}" with Screen Context ON (offline).`;
+            setAssistantReply(demoReply);
+            speakAssistantReply(demoReply);
+          }
+          return;
+        }
+
         if (sid) {
+          setLastContextAnalysis(null);
           const pipeRes = await client.processPipeline({
             session_id: sid,
             transcript_override: clean,
@@ -762,8 +1307,222 @@ export const AppContent: React.FC = () => {
         setIsSubmittingCommand(false);
       }
     },
-    [isMockMode, segments.length, speakAssistantReply, stopSpeaking]
+    [
+      isMockMode,
+      liveExternalWindow,
+      segments,
+      speakAssistantReply,
+      stopSpeaking,
+    ]
   );
+
+  useEffect(() => {
+    handleSubmitCommandRef.current = handleSubmitCommand;
+  }, [handleSubmitCommand]);
+
+  const handleClearConversation = useCallback(() => {
+    stopSpeaking();
+    setAssistantReply(null);
+    setLastContextAnalysis(null);
+    setLastCommandText('');
+    setErrorMessage('');
+    setSegments([
+      {
+        id: 'demo-welcome',
+        text: 'AI Voice Co-Pilot initialized and ready for voice input.',
+        confidence: 0.99,
+        start_time: 0,
+        end_time: 2,
+        is_final: true,
+        revision: 1,
+      },
+    ]);
+  }, [setErrorMessage, stopSpeaking]);
+
+  const handleRetryLastCommand = useCallback(() => {
+    if (lastCommandText.trim()) {
+      void handleSubmitCommand(lastCommandText);
+    }
+  }, [handleSubmitCommand, lastCommandText]);
+
+  const handleSyncDesktopContext = useCallback(async () => {
+    const clean = lastCommandText.trim() || 'What is on my screen right now?';
+    await handleSubmitCommand(clean);
+  }, [handleSubmitCommand, lastCommandText]);
+
+  // Phase 5: Controlled Desktop Action Approval / Reject / Cancel / Emergency Stop Handlers
+  const handleApproveDesktopSequence = useCallback(
+    async (consequentialConfirmed: boolean) => {
+      if (!pendingDesktopSequence || desktopActionState !== 'awaiting_approval') {
+        return;
+      }
+      const now = Date.now();
+      if (now > pendingDesktopSequence.expiresAt) {
+        setDesktopActionState('expired');
+        setDesktopActionMessage('Approval expired before execution. Request a fresh sequence.');
+        return;
+      }
+      if (pendingDesktopSequence.requiresActionSpecificConfirm && !consequentialConfirmed) {
+        setDesktopActionMessage('Consequential action confirmation checkbox is required.');
+        return;
+      }
+
+      desktopCancelRef.current = false;
+      desktopEmergencyStopRef.current = false;
+      setDesktopActionState('executing');
+      setDesktopActionMessage(`Executing approved sequence (${pendingDesktopSequence.steps.length} steps)...`);
+
+      const proof: DesktopApprovalProof = {
+        sequenceId: pendingDesktopSequence.sequenceId,
+        approved: true,
+        approvedDigest: pendingDesktopSequence.sequenceDigest,
+        approvedAt: now,
+        expiresAt: pendingDesktopSequence.expiresAt,
+        consequentialConfirmed,
+      };
+
+      const desktopApi = typeof window !== 'undefined' ? window.desktopAPI : undefined;
+      if (desktopApi?.executeActionSequence) {
+        try {
+          const outcome = await desktopApi.executeActionSequence(pendingDesktopSequence, proof);
+          setDesktopActionState(outcome.state);
+          setDesktopStepStatuses(outcome.stepStatuses);
+          if (outcome.verifiedTargetApp) {
+            setDesktopVerifiedApp(outcome.verifiedTargetApp);
+          }
+          const summaryMsg =
+            outcome.state === 'completed'
+              ? `Executed ${outcome.executedSteps}/${outcome.totalSteps} approved desktop step(s).`
+              : outcome.error || `Execution ended with state: ${outcome.state}.`;
+          setDesktopActionMessage(summaryMsg);
+          setAssistantReply(summaryMsg);
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : 'Desktop action execution failed.';
+          setDesktopActionState('failed');
+          setDesktopActionMessage(msg);
+          setErrorMessage(msg);
+        }
+        return;
+      }
+
+      // Non-Electron browser preview fallback: clearly labeled preview (never alters OS)
+      for (const step of pendingDesktopSequence.steps) {
+        if (desktopEmergencyStopRef.current) {
+          setDesktopActionState('emergency_stopped');
+          setDesktopActionMessage('Preview halted immediately by Emergency Stop.');
+          return;
+        }
+        if (desktopCancelRef.current) {
+          setDesktopActionState('cancelled');
+          setDesktopActionMessage('Remaining preview steps cancelled.');
+          return;
+        }
+        setDesktopStepStatuses((prev) => ({ ...prev, [step.stepId]: 'completed' }));
+      }
+      setDesktopActionState('completed');
+      const previewMsg =
+        'Preview completed (browser mode — launch Electron desktop app for real Windows OS automation).';
+      setDesktopActionMessage(previewMsg);
+      setAssistantReply(previewMsg);
+    },
+    [desktopActionState, pendingDesktopSequence, setErrorMessage]
+  );
+
+  const handleRejectDesktopSequence = useCallback(() => {
+    if (!pendingDesktopSequence) return;
+    const cancelledMap: Record<string, ActionStepExecutionStatus> = {};
+    pendingDesktopSequence.steps.forEach((s) => {
+      cancelledMap[s.stepId] = 'cancelled';
+    });
+    setDesktopStepStatuses(cancelledMap);
+    setDesktopActionState('rejected');
+    setDesktopActionMessage('Sequence rejected by user. No desktop actions were executed.');
+    setAssistantReply('Desktop action sequence rejected. Zero actions executed.');
+  }, [pendingDesktopSequence]);
+
+  const handleCancelDesktopSequence = useCallback(() => {
+    desktopCancelRef.current = true;
+    const desktopApi = typeof window !== 'undefined' ? window.desktopAPI : undefined;
+    if (desktopActionState === 'executing' && desktopApi?.cancelActionSequence && pendingDesktopSequence) {
+      void desktopApi.cancelActionSequence(pendingDesktopSequence.sequenceId).catch(() => {});
+    }
+    if (pendingDesktopSequence) {
+      setDesktopStepStatuses((prev) => {
+        const next: Record<string, ActionStepExecutionStatus> = { ...prev };
+        pendingDesktopSequence.steps.forEach((s) => {
+          if (next[s.stepId] === 'pending') {
+            next[s.stepId] = 'cancelled';
+          }
+        });
+        return next;
+      });
+    }
+    setDesktopActionState('cancelled');
+    setDesktopActionMessage('Remaining actions cancelled by user.');
+  }, [desktopActionState, pendingDesktopSequence]);
+
+  const handleEmergencyStopDesktopActions = useCallback(() => {
+    desktopEmergencyStopRef.current = true;
+    desktopCancelRef.current = true;
+    const desktopApi = typeof window !== 'undefined' ? window.desktopAPI : undefined;
+    if (desktopApi?.emergencyStopActions) {
+      void desktopApi.emergencyStopActions().catch(() => {});
+    }
+    if (pendingDesktopSequence) {
+      setDesktopStepStatuses((prev) => {
+        const next: Record<string, ActionStepExecutionStatus> = { ...prev };
+        pendingDesktopSequence.steps.forEach((s) => {
+          if (next[s.stepId] === 'pending' || next[s.stepId] === 'running') {
+            next[s.stepId] = 'cancelled';
+          }
+        });
+        return next;
+      });
+    }
+    setDesktopActionState('emergency_stopped');
+    setDesktopActionMessage('Emergency Stop triggered. All remaining actions halted immediately.');
+  }, [pendingDesktopSequence]);
+
+  const handleDismissDesktopSequence = useCallback(() => {
+    setPendingDesktopSequence(null);
+    setPendingTargetCandidates(null);
+    setPendingCommandPlan(null);
+    setRequestedTargetAppName(null);
+    setDesktopActionState('idle');
+    setDesktopStepStatuses({});
+    setDesktopActionMessage(null);
+    setDesktopVerifiedApp(null);
+  }, []);
+
+  const handleSelectTargetWindow = useCallback(
+    (selectedWindow: ExternalWindowInfo) => {
+      if (!pendingCommandPlan) return;
+      const boundSeq = finalizeSequenceWithTarget(pendingCommandPlan, selectedWindow);
+      const initStatuses: Record<string, ActionStepExecutionStatus> = {};
+      boundSeq.steps.forEach((step) => {
+        initStatuses[step.stepId] = 'pending';
+      });
+      desktopCancelRef.current = false;
+      desktopEmergencyStopRef.current = false;
+      setPendingTargetCandidates(null);
+      setPendingCommandPlan(null);
+      setPendingDesktopSequence(boundSeq);
+      setDesktopStepStatuses(initStatuses);
+      setDesktopActionState('awaiting_approval');
+      setDesktopVerifiedApp(boundSeq.targetWindow.appName);
+      const msg = `Selected "${boundSeq.targetWindow.windowTitle}" (${boundSeq.targetWindow.appName}). Review and approve to execute.`;
+      setDesktopActionMessage(msg);
+      setAssistantReply(msg);
+    },
+    [pendingCommandPlan]
+  );
+
+  const handleCancelTargetSelection = useCallback(() => {
+    setPendingTargetCandidates(null);
+    setPendingCommandPlan(null);
+    setRequestedTargetAppName(null);
+    setDesktopActionMessage('Target window selection cancelled.');
+  }, []);
 
   // Week 4: Live Workflow Trace Actions (Resume, Retry Step, Audit Trail)
   const handleResumePlan = useCallback(
@@ -816,6 +1575,7 @@ export const AppContent: React.FC = () => {
       streamCleanupRef.current();
       streamCleanupRef.current = null;
     }
+    suppressedSseTurnTextRef.current = null;
     setStreamStatus('Disconnected');
   }, []);
 
@@ -829,21 +1589,36 @@ export const AppContent: React.FC = () => {
     };
   }, []);
 
+  const finalizeBackendAfterStop = useCallback(() => {
+    const sid = backendSessionIdRef.current;
+    closeBackendSessionAndStream();
+    if (sid) {
+      const client = new TypedVoicebotClient();
+      void client.stopSession(sid).catch(() => {});
+    }
+  }, [closeBackendSessionAndStream]);
+
+  const handleStopRecording = useCallback(() => {
+    const pendingStop = stopRecording();
+    if (pendingStop) {
+      void pendingStop.finally(() => {
+        finalizeBackendAfterStop();
+      });
+    } else {
+      finalizeBackendAfterStop();
+    }
+  }, [finalizeBackendAfterStop, stopRecording]);
+
   // Handle start/stop toggle
   const handleToggleRecording = useCallback(() => {
     if (isRecording) {
-      closeBackendSessionAndStream();
-      stopRecording();
-      if (backendSessionIdRef.current) {
-        const client = new TypedVoicebotClient();
-        void client.stopSession(backendSessionIdRef.current).catch(() => {});
-      }
+      handleStopRecording();
     } else {
       setSelectedSessionId(null);
       void initBackendSessionAndStream();
       startRecording();
     }
-  }, [isRecording, closeBackendSessionAndStream, initBackendSessionAndStream, startRecording, stopRecording]);
+  }, [isRecording, handleStopRecording, initBackendSessionAndStream, startRecording]);
 
   const handlePauseRecording = useCallback(() => {
     pauseRecording();
@@ -860,15 +1635,6 @@ export const AppContent: React.FC = () => {
       void client.resumeSession(backendSessionIdRef.current).catch(() => {});
     }
   }, [resumeRecording]);
-
-  const handleStopRecording = useCallback(() => {
-    closeBackendSessionAndStream();
-    stopRecording();
-    if (backendSessionIdRef.current) {
-      const client = new TypedVoicebotClient();
-      void client.stopSession(backendSessionIdRef.current).catch(() => {});
-    }
-  }, [closeBackendSessionAndStream, stopRecording]);
 
   // Mini-HUD orbital microphone toggle (cycles Start -> Pause -> Resume cleanly)
   const handleMiniHudMicToggle = useCallback(() => {
@@ -897,14 +1663,18 @@ export const AppContent: React.FC = () => {
         return;
       }
 
-      if (e.altKey && (e.key === 'p' || e.key === 'P')) {
+      if (!e.altKey) {
+        return;
+      }
+
+      if (e.code === 'KeyP' || e.key === 'p' || e.key === 'P') {
         e.preventDefault();
         if (recordingState === 'recording') {
           handlePauseRecording();
         } else if (recordingState === 'paused') {
           handleResumeRecording();
         }
-      } else if (e.altKey && (e.key === 'r' || e.key === 'R')) {
+      } else if (e.code === 'KeyR' || e.key === 'r' || e.key === 'R') {
         e.preventDefault();
         if (recordingState === 'idle') {
           setSelectedSessionId(null);
@@ -913,7 +1683,7 @@ export const AppContent: React.FC = () => {
         } else {
           handleStopRecording();
         }
-      } else if (e.altKey && (e.key === 'c' || e.key === 'C')) {
+      } else if (e.code === 'KeyC' || e.key === 'c' || e.key === 'C') {
         e.preventDefault();
         setIsScreenContextEnabled((prev) => !prev);
       }
@@ -1056,6 +1826,16 @@ export const AppContent: React.FC = () => {
           activePlan={activePlan}
           pendingApproval={activeApprovalRequest}
           isScreenContextEnabled={isScreenContextEnabled}
+          activeAppName={
+            isScreenContextEnabled && liveExternalWindow?.available
+              ? liveExternalWindow.appName
+              : null
+          }
+          contextIssue={isScreenContextEnabled ? lastContextAnalysis?.detected_issue ?? null : null}
+          suggestedSolution={
+            isScreenContextEnabled ? lastContextAnalysis?.suggested_solution ?? null : null
+          }
+          hasRetryableCommand={Boolean(lastCommandText.trim())}
           voiceReplyEnabled={voiceReplyEnabled}
           isSpeaking={isSpeaking}
           isMockMode={isMockMode}
@@ -1068,14 +1848,34 @@ export const AppContent: React.FC = () => {
           onSubmitCommand={(text) => {
             void handleSubmitCommand(text);
           }}
+          onRetryLastCommand={handleRetryLastCommand}
+          onClearConversation={handleClearConversation}
           onApprove={(requestId) => handleApproveAction(requestId)}
           onReject={(requestId) => handleRejectAction(requestId)}
           onOpenApprovalDetails={() => {
-            setHudMode('studio');
+            switchHudMode('studio');
             setIsApprovalDialogOpen(true);
           }}
-          onExpandToStudio={() => setHudMode('studio')}
-          onCloseHud={() => setHudMode('studio')}
+          desktopActionSequence={pendingDesktopSequence}
+          desktopTargetCandidates={pendingTargetCandidates}
+          desktopActionState={desktopActionState}
+          desktopStepStatuses={desktopStepStatuses}
+          onSelectDesktopTargetWindow={handleSelectTargetWindow}
+          onCancelDesktopTargetSelection={handleCancelTargetSelection}
+          onApproveDesktopSequence={(confirmed) => {
+            void handleApproveDesktopSequence(confirmed);
+          }}
+          onRejectDesktopSequence={handleRejectDesktopSequence}
+          onCancelDesktopSequence={handleCancelDesktopSequence}
+          onEmergencyStopDesktopActions={handleEmergencyStopDesktopActions}
+          onExpandToStudio={() => switchHudMode('studio')}
+          onCloseHud={() => {
+            if (isDesktopApp && window.desktopAPI) {
+              void window.desktopAPI.closeWindow();
+            } else {
+              switchHudMode('studio');
+            }
+          }}
         />
 
         <ApprovalDialog
@@ -1109,7 +1909,15 @@ export const AppContent: React.FC = () => {
         if (isSpeaking) stopSpeaking();
         setVoiceReplyEnabled((prev) => !prev);
       }}
-      onOpenMiniHud={() => setHudMode('mini')}
+      startupEnabled={isDesktopApp ? startupEnabled : undefined}
+      onToggleStartup={
+        isDesktopApp
+          ? (enabled) => {
+              void handleToggleStartup(enabled);
+            }
+          : undefined
+      }
+      onOpenMiniHud={() => switchHudMode('mini')}
     >
       {/* Visible Mock Mode Banner */}
       {isMockMode && (
@@ -1220,6 +2028,31 @@ export const AppContent: React.FC = () => {
         </div>
       </div>
 
+      {/* Phase 5: Controlled Desktop Action Approval & Progress Panel */}
+      {(pendingDesktopSequence || (pendingTargetCandidates && pendingTargetCandidates.length > 1)) && (
+        <div className="desktop-action-section-wrapper">
+          <ActionApprovalPanel
+            sequence={pendingDesktopSequence}
+            targetCandidates={pendingTargetCandidates}
+            requestedAppName={requestedTargetAppName}
+            executionState={desktopActionState}
+            stepStatuses={desktopStepStatuses}
+            statusMessage={desktopActionMessage}
+            verifiedTargetApp={desktopVerifiedApp}
+            isDesktopRuntime={isDesktopApp}
+            onSelectTargetWindow={handleSelectTargetWindow}
+            onCancelSelection={handleCancelTargetSelection}
+            onApprove={(confirmed) => {
+              void handleApproveDesktopSequence(confirmed);
+            }}
+            onReject={handleRejectDesktopSequence}
+            onCancel={handleCancelDesktopSequence}
+            onEmergencyStop={handleEmergencyStopDesktopActions}
+            onDismiss={handleDismissDesktopSequence}
+          />
+        </div>
+      )}
+
       {/* Week 3 D18 & D19: Agentic Workflow & Human Approval Section */}
       <div className="workflow-section-wrapper">
         {/* Pending Approval Banner when modal is dismissed without decision */}
@@ -1275,6 +2108,10 @@ export const AppContent: React.FC = () => {
           isScreenContextEnabled={isScreenContextEnabled}
           onToggleScreenContext={setIsScreenContextEnabled}
           isOffline={!isServiceOnline}
+          liveExternalWindow={isScreenContextEnabled ? liveExternalWindow : null}
+          liveDesktopSnapshot={isScreenContextEnabled ? liveDesktopSnapshot : null}
+          lastContextAnalysis={isScreenContextEnabled ? lastContextAnalysis : null}
+          onSyncDesktopContext={isDesktopApp ? handleSyncDesktopContext : undefined}
         />
       </div>
 

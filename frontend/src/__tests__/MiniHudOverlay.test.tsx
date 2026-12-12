@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { MiniHudOverlay } from '../components/MiniHudOverlay';
 import { ApprovalRequest } from '../types/workflow';
+import { buildDesktopActionSequence } from '../utils/actionProposal';
 
 afterEach(() => {
   cleanup();
@@ -193,5 +194,184 @@ describe('MiniHudOverlay Component', () => {
     unmount();
     expect(closeSpy).toHaveBeenCalled();
     delete (window as unknown as { documentPictureInPicture?: unknown }).documentPictureInPicture;
+  });
+
+  it('renders Phase 3 holographic vortex spiral layers, particles, and live waveform ribbon', () => {
+    const { container } = render(
+      <MiniHudOverlay {...baseProps} recordingState="recording" micAmplitude={0.75} />
+    );
+
+    expect(container.querySelector('.vortex-energy-halo-ring')).toBeTruthy();
+    expect(container.querySelector('.vortex-spiral-outer')).toBeTruthy();
+    expect(container.querySelector('.vortex-spiral-inner')).toBeTruthy();
+    expect(container.querySelectorAll('.vortex-particle')).toHaveLength(10);
+    expect(container.querySelector('.mini-hud-ribbon-wrap.is-live-wave')).toBeTruthy();
+    expect(container.querySelector('.mini-hud-liquid-tail')).toBeTruthy();
+  });
+
+  it('allows repositioning via orb anchor in Electron desktop mode without blocking satellite buttons', () => {
+    const moveWindowBy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(window, 'desktopAPI', {
+      configurable: true,
+      value: {
+        isDesktop: true,
+        getWindowState: vi.fn(),
+        setWindowMode: vi.fn(),
+        minimizeWindow: vi.fn(),
+        closeWindow: vi.fn(),
+        moveWindowBy,
+        onWindowModeChange: vi.fn(() => () => {}),
+        onGlobalToggleCapture: vi.fn(() => () => {}),
+      },
+    });
+
+    const { container } = render(<MiniHudOverlay {...baseProps} />);
+    const orbAnchor = container.querySelector('.mini-hud-orb-anchor')!;
+
+    fireEvent(
+      orbAnchor,
+      new MouseEvent('pointerdown', {
+        bubbles: true,
+        screenX: 100,
+        screenY: 100,
+        clientX: 100,
+        clientY: 100,
+      })
+    );
+    fireEvent(
+      window,
+      new MouseEvent('pointermove', {
+        bubbles: true,
+        screenX: 112,
+        screenY: 105,
+        clientX: 112,
+        clientY: 105,
+      })
+    );
+    fireEvent.pointerUp(window);
+
+    expect(moveWindowBy).toHaveBeenCalledWith(12, 5);
+
+    const micBtn = container.querySelector('.vortex-satellite.sat-top')!;
+    fireEvent(
+      micBtn,
+      new MouseEvent('pointerdown', {
+        bubbles: true,
+        screenX: 112,
+        screenY: 105,
+        clientX: 112,
+        clientY: 105,
+      })
+    );
+    fireEvent(
+      window,
+      new MouseEvent('pointermove', {
+        bubbles: true,
+        screenX: 130,
+        screenY: 120,
+        clientX: 130,
+        clientY: 120,
+      })
+    );
+    fireEvent.pointerUp(window);
+
+    expect(moveWindowBy).toHaveBeenCalledTimes(1);
+    delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+  });
+
+  it('displays Screen Context ACTIVE indicator with active app, immediate disable, thinking state, issue/fix, Retry, and Clear', () => {
+    const onToggleScreenContext = vi.fn();
+    const onRetry = vi.fn();
+    const onClear = vi.fn();
+
+    const { rerender } = render(
+      <MiniHudOverlay
+        {...baseProps}
+        isScreenContextEnabled={true}
+        activeAppName="Visual Studio Code"
+        contextIssue="Python TypeError"
+        assistantReply="A string is passed where an integer is expected."
+        suggestedSolution="Wrap argument in int()."
+        hasRetryableCommand={true}
+        onToggleScreenContext={onToggleScreenContext}
+        onRetryLastCommand={onRetry}
+        onClearConversation={onClear}
+      />
+    );
+
+    expect(screen.getByText('SCREEN CONTEXT ACTIVE')).toBeTruthy();
+    expect(screen.getByText('Visual Studio Code')).toBeTruthy();
+    expect(screen.getByText('Python TypeError')).toBeTruthy();
+    expect(screen.getByText(/Wrap argument in int\(\)/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Disable Screen Context immediately' }));
+    expect(onToggleScreenContext).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry last question' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear conversation' }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <MiniHudOverlay
+        {...baseProps}
+        isScreenContextEnabled={true}
+        activeAppName="Visual Studio Code"
+        isSubmittingCommand={true}
+      />
+    );
+    expect(screen.getByText(/Analyzing Visual Studio Code context/i)).toBeTruthy();
+  });
+
+  it('renders Phase 5 desktop action gate and Emergency Stop inside Mini-HUD cleanly', () => {
+    const onApproveSeq = vi.fn();
+    const onRejectSeq = vi.fn();
+    const onCancelSeq = vi.fn();
+    const onStop = vi.fn();
+
+    const seq = buildDesktopActionSequence({
+      sequenceId: 'seq-mini-1',
+      title: 'Scroll down in VS Code',
+      intentSummary: 'Scroll down 3 notches',
+      targetWindow: { appName: 'Visual Studio Code', windowTitle: 'app.py' },
+      steps: [
+        {
+          stepId: 'step-1',
+          kind: 'scroll',
+          description: 'Scroll down',
+          targetLabel: 'Editor pane',
+          direction: 'down',
+          amount: 3,
+          expectedResult: 'Scrolled down',
+        },
+      ],
+    });
+
+    render(
+      <MiniHudOverlay
+        {...baseProps}
+        desktopActionSequence={seq}
+        desktopActionState="awaiting_approval"
+        desktopStepStatuses={{ 'step-1': 'pending' }}
+        onApproveDesktopSequence={onApproveSeq}
+        onRejectDesktopSequence={onRejectSeq}
+        onCancelDesktopSequence={onCancelSeq}
+        onEmergencyStopDesktopActions={onStop}
+      />
+    );
+
+    expect(screen.getByText('Action Gate · Visual Studio Code')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Approve desktop action from Mini-HUD' }));
+    expect(onApproveSeq).toHaveBeenCalledWith(false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reject desktop action from Mini-HUD' }));
+    expect(onRejectSeq).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel desktop action sequence' }));
+    expect(onCancelSeq).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Emergency Stop desktop actions' }));
+    expect(onStop).toHaveBeenCalledTimes(1);
   });
 });

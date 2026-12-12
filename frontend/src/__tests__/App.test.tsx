@@ -18,10 +18,15 @@ import {
 import { App } from '../App';
 
 class FakeMediaRecorder {
+  public static latestInstance: FakeMediaRecorder | null = null;
   state: RecordingState = 'inactive';
   mimeType = 'audio/webm';
   ondataavailable: ((event: BlobEvent) => void) | null = null;
   onstop: ((event: Event) => void) | null = null;
+
+  constructor() {
+    FakeMediaRecorder.latestInstance = this;
+  }
 
   start() {
     this.state = 'recording';
@@ -1655,5 +1660,571 @@ describe('App Component', () => {
       expect(screen.getByRole('heading', { name: 'Recording Studio' })).toBeTruthy();
       expect(screen.queryByRole('complementary', { name: 'Emerald Vortex Mini-HUD' })).toBeNull();
     });
+  });
+
+  it('starts in Floating Mini-HUD when running inside Electron desktopAPI and coordinates expand/minimize/close IPC', async () => {
+    let shortcutCb: (() => void) | null = null;
+    const setWindowMode = vi.fn().mockResolvedValue({
+      mode: 'studio',
+      alwaysOnTop: true,
+      bounds: { x: 100, y: 100, width: 1180, height: 780 },
+      scaleFactor: 1,
+    });
+    const minimizeWindow = vi.fn().mockResolvedValue(undefined);
+    const closeWindow = vi.fn().mockResolvedValue(undefined);
+
+    Object.defineProperty(window, 'desktopAPI', {
+      configurable: true,
+      value: {
+        isDesktop: true,
+        platform: 'win32',
+        setWindowMode,
+        minimizeWindow,
+        closeWindow,
+        moveWindowBy: vi.fn().mockResolvedValue(undefined),
+        getWindowState: vi.fn().mockResolvedValue({
+          mode: 'mini',
+          alwaysOnTop: true,
+          bounds: { x: 800, y: 600, width: 500, height: 270 },
+          scaleFactor: 1,
+        }),
+        onActivateShortcut: (cb: () => void) => {
+          shortcutCb = cb;
+          return () => {
+            shortcutCb = null;
+          };
+        },
+        onWindowModeChanged: () => () => {},
+      },
+    });
+
+    try {
+      render(<App />);
+
+      // Desktop mode opens in Mini-HUD with transparent class & global shortcut focus
+      expect(screen.getByRole('complementary', { name: 'Emerald Vortex Mini-HUD' })).toBeTruthy();
+      expect(document.body.classList.contains('desktop-mini-mode')).toBe(true);
+
+      act(() => {
+        shortcutCb?.();
+      });
+      expect(document.activeElement).toBe(screen.getByLabelText('Mini-HUD command prompt'));
+
+      // Expand to Studio triggers desktopAPI.setWindowMode('studio')
+      fireEvent.click(screen.getByRole('button', { name: 'Expand to Full Studio' }));
+      expect(setWindowMode).toHaveBeenCalledWith('studio');
+
+      await waitFor(() => {
+        expect(screen.getByRole('heading', { name: 'Recording Studio' })).toBeTruthy();
+        expect(document.body.classList.contains('desktop-studio-mode')).toBe(true);
+      });
+
+      // Desktop Studio Minimize button switches back to floating Mini-HUD (does not hide window)
+      fireEvent.click(screen.getByRole('button', { name: 'Minimize Studio to Mini-HUD' }));
+      expect(setWindowMode).toHaveBeenCalledWith('mini');
+      expect(minimizeWindow).not.toHaveBeenCalled();
+
+      await waitFor(() => {
+        expect(screen.getByRole('complementary', { name: 'Emerald Vortex Mini-HUD' })).toBeTruthy();
+        expect(document.body.classList.contains('desktop-mini-mode')).toBe(true);
+      });
+
+      // Re-expand to Studio and verify Close button remains separate and closes window
+      fireEvent.click(screen.getByRole('button', { name: 'Expand to Full Studio' }));
+      await waitFor(() => {
+        expect(screen.getByRole('heading', { name: 'Recording Studio' })).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Close desktop window' }));
+      expect(closeWindow).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+      document.body.classList.remove('desktop-mini-mode', 'desktop-studio-mode');
+    }
+  });
+
+  it('exposes separate Hide to System Tray, Exit Emerald Vortex, and Windows Startup (OFF by default) controls in Studio', async () => {
+    const hideWindow = vi.fn().mockResolvedValue(undefined);
+    const exitApplication = vi.fn().mockResolvedValue(undefined);
+    const getStartupSetting = vi.fn().mockResolvedValue({ openAtLogin: false, supported: true });
+    const setStartupSetting = vi.fn().mockResolvedValue({ openAtLogin: true, supported: true });
+
+    (window as unknown as { desktopAPI?: unknown }).desktopAPI = {
+      isDesktop: true,
+      platform: 'win32',
+      setWindowMode: vi.fn().mockResolvedValue('studio'),
+      getWindowMode: vi.fn().mockResolvedValue('studio'),
+      minimizeWindow: vi.fn().mockResolvedValue(undefined),
+      hideWindow,
+      closeWindow: vi.fn().mockResolvedValue(undefined),
+      exitApplication,
+      getStartupSetting,
+      setStartupSetting,
+      onStartupChanged: () => () => {},
+      onActivateShortcut: () => () => {},
+      onWindowModeChanged: () => () => {},
+    };
+
+    try {
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByRole('complementary', { name: 'Emerald Vortex Mini-HUD' })).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Expand to Full Studio' }));
+
+      await waitFor(() => {
+        expect(screen.getByRole('heading', { name: 'Recording Studio' })).toBeTruthy();
+      });
+
+      // Windows Startup must default to OFF
+      const startupSwitch = screen.getByRole('switch', {
+        name: /Launch Emerald Vortex at Windows startup: OFF/i,
+      });
+      expect(startupSwitch.getAttribute('aria-checked')).toBe('false');
+
+      fireEvent.click(startupSwitch);
+      await waitFor(() => {
+        expect(setStartupSetting).toHaveBeenCalledWith(true);
+      });
+
+      // Hide to tray and Exit must stay separate
+      fireEvent.click(screen.getByRole('button', { name: 'Hide to System Tray' }));
+      expect(hideWindow).toHaveBeenCalledTimes(1);
+      expect(exitApplication).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Exit Emerald Vortex' }));
+      expect(exitApplication).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+      document.body.classList.remove('desktop-mini-mode', 'desktop-studio-mode');
+    }
+  });
+
+  it('uses backend STT on stop in Electron mode, waits before closing session, and prevents duplicate transcripts', async () => {
+    class BrokenElectronWebkitSpeech extends FakeSpeechRecognition {
+      start() {
+        this.onerror?.({ error: 'network' });
+      }
+    }
+
+    vi.stubGlobal('SpeechRecognition', undefined);
+    vi.stubGlobal('webkitSpeechRecognition', BrokenElectronWebkitSpeech);
+
+    (window as unknown as { desktopAPI?: unknown }).desktopAPI = {
+      isDesktop: true,
+      platform: 'win32',
+      setWindowMode: vi.fn().mockResolvedValue('studio'),
+      getWindowMode: vi.fn().mockResolvedValue('studio'),
+      minimizeWindow: vi.fn().mockResolvedValue(undefined),
+      hideWindow: vi.fn().mockResolvedValue(undefined),
+      closeWindow: vi.fn().mockResolvedValue(undefined),
+      exitApplication: vi.fn().mockResolvedValue(undefined),
+      getStartupSetting: vi.fn().mockResolvedValue({ openAtLogin: false, supported: true }),
+      setStartupSetting: vi.fn().mockResolvedValue({ openAtLogin: false, supported: true }),
+      onStartupChanged: () => () => {},
+      onActivateShortcut: () => () => {},
+      onWindowModeChanged: () => () => {},
+    };
+
+    const callOrder: string[] = [];
+    let streamClosedDuringTranscribe: boolean | null = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : (input as Request).url;
+      if (url.includes('/health')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: { status: 'healthy', service: 'sdk-9-voicebot', mock_mode: true },
+          }),
+        } as Response;
+      }
+      if (url.endsWith('/sessions')) {
+        callOrder.push('createSession');
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            success: true,
+            data: { session_id: 'electron-stt-session', status: 'created', created_at: Date.now() },
+          }),
+        } as Response;
+      }
+      if (url.includes('/stt/transcribe')) {
+        callOrder.push('transcribeAudio');
+        streamClosedDuringTranscribe = MockEventSource.instances[0]?.closed ?? null;
+        // Also simulate backend SSE echoing transcript.final while stream is still open
+        MockEventSource.instances[0]?.simulateEvent('transcript.final', {
+          event_id: 'evt-stt-echo-1',
+          event_type: 'transcript.final',
+          schema_version: '1.0',
+          session_id: 'electron-stt-session',
+          timestamp: new Date().toISOString(),
+          producer: 'speech_to_text',
+          payload: { text: 'Explain this TypeError please' },
+        });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: {
+              text: 'Explain this TypeError please',
+              segments: [
+                {
+                  id: 'seg-0-0',
+                  text: 'Explain this TypeError please',
+                  confidence: 0.92,
+                  start_time: 0,
+                  end_time: 2,
+                  is_final: true,
+                },
+              ],
+              confidence: 0.92,
+              provider: 'mock',
+              model_name: 'fake-transcriber-v1',
+              is_fallback: false,
+              mock_mode: true,
+              received_bytes: 16,
+            },
+          }),
+        } as Response;
+      }
+      if (url.includes('/pipeline/process')) {
+        callOrder.push('pipelineProcess');
+        // Simulate backend pipeline ALSO emitting transcript.final on SSE
+        MockEventSource.instances[0]?.simulateEvent('transcript.final', {
+          event_id: 'evt-pipe-echo-1',
+          event_type: 'transcript.final',
+          schema_version: '1.0',
+          session_id: 'electron-stt-session',
+          timestamp: new Date().toISOString(),
+          producer: 'speech_to_text',
+          payload: {
+            text: 'Explain this TypeError please',
+            segments: [
+              {
+                id: 'seg-override-0',
+                text: 'Explain this TypeError please',
+                confidence: 0.98,
+                start_time: 0,
+                end_time: 2,
+                is_final: true,
+              },
+            ],
+          },
+        });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: {
+              session_id: 'electron-stt-session',
+              mock_mode: true,
+              audio: {},
+              transcription: { text: 'Explain this TypeError please', segments: [] },
+              reasoning: { direct_response: 'A TypeError occurs when incompatible types are combined.' },
+              workflow: { status: 'completed', approval_required: false },
+            },
+          }),
+        } as Response;
+      }
+      if (url.includes('/sessions/electron-stt-session/stop')) {
+        callOrder.push('stopSession');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: { session_id: 'electron-stt-session', status: 'stopped', created_at: Date.now() },
+          }),
+        } as Response;
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: {} }) } as Response;
+    });
+
+    try {
+      render(<App />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Expand to Full Studio' }));
+
+      const startBtn = await screen.findByRole('button', { name: 'Start Voice Capture' });
+      fireEvent.click(startBtn);
+
+      const stopBtn = await screen.findByRole('button', { name: 'Stop Recording' });
+      expect(screen.queryByText(/Speech recognition error: network/i)).toBeNull();
+
+      await waitFor(() => {
+        expect(MockEventSource.instances.length).toBe(1);
+      });
+
+      act(() => {
+        FakeMediaRecorder.latestInstance?.ondataavailable?.({
+          data: new Blob(['mock-audio-payload'], { type: 'audio/webm' }),
+        } as unknown as BlobEvent);
+      });
+
+      fireEvent.click(stopBtn);
+
+      await waitFor(() => {
+        expect(callOrder).toEqual([
+          'createSession',
+          'transcribeAudio',
+          'pipelineProcess',
+          'stopSession',
+        ]);
+      });
+
+      expect(streamClosedDuringTranscribe).toBe(false);
+      expect(MockEventSource.instances[0].closed).toBe(true);
+      expect(screen.queryByText(/Speech recognition error: network/i)).toBeNull();
+
+      // Recognized utterance must appear only once in the Transcript Timeline (no duplicate userSegment/SSE echo)
+      const timelineSection = screen.getByRole('region', { name: 'Transcript Viewer' });
+      const matchingSegments = within(timelineSection).getAllByText('Explain this TypeError please');
+      expect(matchingSegments).toHaveLength(1);
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+      document.body.classList.remove('desktop-mini-mode', 'desktop-studio-mode');
+    }
+  });
+
+  it('surfaces backend STT failures visibly in Electron mode instead of swallowing errors silently', async () => {
+    vi.stubGlobal('SpeechRecognition', undefined);
+    vi.stubGlobal('webkitSpeechRecognition', undefined);
+
+    (window as unknown as { desktopAPI?: unknown }).desktopAPI = {
+      isDesktop: true,
+      platform: 'win32',
+      setWindowMode: vi.fn().mockResolvedValue('studio'),
+      getWindowMode: vi.fn().mockResolvedValue('studio'),
+      minimizeWindow: vi.fn().mockResolvedValue(undefined),
+      hideWindow: vi.fn().mockResolvedValue(undefined),
+      closeWindow: vi.fn().mockResolvedValue(undefined),
+      exitApplication: vi.fn().mockResolvedValue(undefined),
+      getStartupSetting: vi.fn().mockResolvedValue({ openAtLogin: false, supported: true }),
+      setStartupSetting: vi.fn().mockResolvedValue({ openAtLogin: false, supported: true }),
+      onStartupChanged: () => () => {},
+      onActivateShortcut: () => () => {},
+      onWindowModeChanged: () => () => {},
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : (input as Request).url;
+      if (url.includes('/health')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, data: { status: 'healthy', service: 'sdk-9-voicebot', mock_mode: false } }),
+        } as Response;
+      }
+      if (url.endsWith('/sessions')) {
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            success: true,
+            data: { session_id: 'electron-stt-err-session', status: 'created', created_at: Date.now() },
+          }),
+        } as Response;
+      }
+      if (url.includes('/stt/transcribe')) {
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({ error: { message_safe_for_user: 'STT provider offline' } }),
+        } as Response;
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: {} }) } as Response;
+    });
+
+    try {
+      render(<App />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Expand to Full Studio' }));
+
+      const startBtn = await screen.findByRole('button', { name: 'Start Voice Capture' });
+      fireEvent.click(startBtn);
+      const stopBtn = await screen.findByRole('button', { name: 'Stop Recording' });
+
+      act(() => {
+        FakeMediaRecorder.latestInstance?.ondataavailable?.({
+          data: new Blob(['mock-audio-payload'], { type: 'audio/webm' }),
+        } as unknown as BlobEvent);
+      });
+
+      fireEvent.click(stopBtn);
+
+      await waitFor(() => {
+        const alertBanner = screen.getByRole('alert');
+        expect(alertBanner.textContent).toContain('Speech transcription error:');
+        expect(alertBanner.textContent).toContain('STT provider offline');
+      });
+
+      await waitFor(() => {
+        expect(MockEventSource.instances[0].closed).toBe(true);
+      });
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+      document.body.classList.remove('desktop-mini-mode', 'desktop-studio-mode');
+    }
+  });
+
+  it('creates separate unique Transcript Timeline entries across repeated recordings', async () => {
+    vi.stubGlobal('SpeechRecognition', undefined);
+    vi.stubGlobal('webkitSpeechRecognition', undefined);
+
+    (window as unknown as { desktopAPI?: unknown }).desktopAPI = {
+      isDesktop: true,
+      platform: 'win32',
+      setWindowMode: vi.fn().mockResolvedValue('studio'),
+      getWindowMode: vi.fn().mockResolvedValue('studio'),
+      minimizeWindow: vi.fn().mockResolvedValue(undefined),
+      hideWindow: vi.fn().mockResolvedValue(undefined),
+      closeWindow: vi.fn().mockResolvedValue(undefined),
+      exitApplication: vi.fn().mockResolvedValue(undefined),
+      getStartupSetting: vi.fn().mockResolvedValue({ openAtLogin: false, supported: true }),
+      setStartupSetting: vi.fn().mockResolvedValue({ openAtLogin: false, supported: true }),
+      onStartupChanged: () => () => {},
+      onActivateShortcut: () => () => {},
+      onWindowModeChanged: () => () => {},
+    };
+
+    let sessionNum = 0;
+    let sttCallCount = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : (input as Request).url;
+      if (url.includes('/health')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: { status: 'healthy', service: 'sdk-9-voicebot', mock_mode: false },
+          }),
+        } as Response;
+      }
+      if (url.endsWith('/sessions')) {
+        sessionNum += 1;
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            success: true,
+            data: { session_id: `repeat-sess-${sessionNum}`, status: 'created', created_at: Date.now() },
+          }),
+        } as Response;
+      }
+      if (url.includes('/stt/transcribe')) {
+        sttCallCount += 1;
+        const text = sttCallCount === 1 ? 'Hello, how are you?' : 'Hello, how are you?';
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: {
+              text,
+              segments: [
+                {
+                  id: 'seg-0-0',
+                  text,
+                  confidence: 0.96,
+                  start_time: 0,
+                  end_time: 1.5,
+                  is_final: true,
+                },
+              ],
+              confidence: 0.96,
+              provider: 'openai_whisper',
+              model_name: 'whisper-1',
+              is_fallback: false,
+              mock_mode: false,
+              received_bytes: 24,
+            },
+          }),
+        } as Response;
+      }
+      if (url.includes('/pipeline/process')) {
+        const es = MockEventSource.instances[MockEventSource.instances.length - 1];
+        es?.simulateEvent('transcript.final', {
+          event_id: `evt-repeat-${sttCallCount}`,
+          event_type: 'transcript.final',
+          schema_version: '1.0',
+          session_id: `repeat-sess-${sessionNum}`,
+          timestamp: new Date().toISOString(),
+          producer: 'speech_to_text',
+          payload: {
+            text: 'Hello, how are you?',
+            segments: [
+              {
+                id: 'seg-override-0',
+                text: 'Hello, how are you?',
+                confidence: 0.98,
+                start_time: 0,
+                end_time: 1.5,
+                is_final: true,
+              },
+            ],
+          },
+        });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: {
+              session_id: `repeat-sess-${sessionNum}`,
+              mock_mode: false,
+              audio: {},
+              transcription: { text: 'Hello, how are you?', segments: [] },
+              reasoning: { direct_response: 'Doing well! Ready to help.' },
+              workflow: { status: 'completed', approval_required: false },
+            },
+          }),
+        } as Response;
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true, data: {} }) } as Response;
+    });
+
+    try {
+      render(<App />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Expand to Full Studio' }));
+
+      // Recording 1
+      fireEvent.click(await screen.findByRole('button', { name: 'Start Voice Capture' }));
+      await waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+      act(() => {
+        FakeMediaRecorder.latestInstance?.ondataavailable?.({
+          data: new Blob(['audio-1'], { type: 'audio/webm' }),
+        } as unknown as BlobEvent);
+      });
+      fireEvent.click(await screen.findByRole('button', { name: 'Stop Recording' }));
+      await waitFor(() => expect(sttCallCount).toBe(1));
+
+      // Recording 2
+      fireEvent.click(await screen.findByRole('button', { name: 'Start Voice Capture' }));
+      await waitFor(() => expect(MockEventSource.instances.length).toBe(2));
+      act(() => {
+        FakeMediaRecorder.latestInstance?.ondataavailable?.({
+          data: new Blob(['audio-2'], { type: 'audio/webm' }),
+        } as unknown as BlobEvent);
+      });
+      fireEvent.click(await screen.findByRole('button', { name: 'Stop Recording' }));
+      await waitFor(() => expect(sttCallCount).toBe(2));
+
+      await waitFor(() => {
+        const timelineSection = screen.getByRole('region', { name: 'Transcript Viewer' });
+        const entries = within(timelineSection).getAllByText('Hello, how are you?');
+        expect(entries).toHaveLength(2);
+      });
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+      document.body.classList.remove('desktop-mini-mode', 'desktop-studio-mode');
+    }
   });
 });

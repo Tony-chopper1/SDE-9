@@ -438,4 +438,269 @@ describe('useVoiceRecorder hook', () => {
       'First sentence before pause. Second sentence after resume.'
     );
   });
+
+  it('captures MediaRecorder audio chunks for Electron backend STT when SpeechRecognition is absent', async () => {
+    vi.stubGlobal('SpeechRecognition', undefined);
+    vi.stubGlobal('webkitSpeechRecognition', undefined);
+    const onAudioCaptured = vi.fn();
+
+    const { result } = renderHook(() => useVoiceRecorder({ onAudioCaptured }));
+
+    await act(async () => {
+      await result.current.startRecording();
+    });
+
+    // No noisy unsupported error banner when MediaRecorder fallback + STT callback is configured
+    expect(result.current.errorMessage).toBe('');
+    expect(result.current.isRecording).toBe(true);
+
+    act(() => {
+      createdMediaRecorder?.ondataavailable?.({
+        data: new Blob(['pcm-frame-bytes'], { type: 'audio/webm' }),
+      } as unknown as BlobEvent);
+    });
+
+    act(() => {
+      result.current.stopRecording();
+    });
+
+    expect(onAudioCaptured).toHaveBeenCalledTimes(1);
+    const [blob, mimeType] = onAudioCaptured.mock.calls[0];
+    expect(blob).toBeInstanceOf(Blob);
+    expect(mimeType).toContain('audio/');
+  });
+
+  it('prefers MediaRecorder backend STT in Electron desktop mode even when webkitSpeechRecognition exists', async () => {
+    class FailingWebkitRecognition extends MockRecognition {
+      start = vi.fn(() => {
+        this.onerror?.({ error: 'network' } as SpeechRecognitionErrorEvent);
+      });
+    }
+
+    vi.stubGlobal('SpeechRecognition', undefined);
+    vi.stubGlobal('webkitSpeechRecognition', FailingWebkitRecognition);
+    (window as unknown as { desktopAPI?: { isDesktop: boolean } }).desktopAPI = {
+      isDesktop: true,
+    };
+
+    try {
+      const onAudioCaptured = vi.fn().mockResolvedValue(undefined);
+      const { result } = renderHook(() => useVoiceRecorder({ onAudioCaptured }));
+
+      await act(async () => {
+        await result.current.startRecording();
+      });
+
+      // Browser Web Speech must NOT be started in Electron when MediaRecorder + onAudioCaptured exist
+      expect(createdRecognition).toBeNull();
+      expect(result.current.errorMessage).toBe('');
+      expect(result.current.isRecording).toBe(true);
+      expect(createdMediaRecorder?.start).toHaveBeenCalledWith(1000);
+
+      act(() => {
+        createdMediaRecorder?.ondataavailable?.({
+          data: new Blob(['chunk-1-'], { type: 'audio/webm' }),
+        } as unknown as BlobEvent);
+        createdMediaRecorder?.ondataavailable?.({
+          data: new Blob(['chunk-2'], { type: 'audio/webm' }),
+        } as unknown as BlobEvent);
+      });
+
+      // Chunks accumulate during recording and only upload once as a single complete Blob on stop
+      expect(onAudioCaptured).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await result.current.stopRecording();
+      });
+
+      expect(onAudioCaptured).toHaveBeenCalledTimes(1);
+      const [combinedBlob] = onAudioCaptured.mock.calls[0];
+      expect(combinedBlob.size).toBe('chunk-1-chunk-2'.length);
+      expect(result.current.errorMessage).toBe('');
+      expect(result.current.isRecording).toBe(false);
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+    }
+  });
+
+  it('shows visible error feedback when zero audio chunks are captured in Electron mode', async () => {
+    vi.stubGlobal('SpeechRecognition', undefined);
+    vi.stubGlobal('webkitSpeechRecognition', undefined);
+    (window as unknown as { desktopAPI?: { isDesktop: boolean } }).desktopAPI = {
+      isDesktop: true,
+    };
+
+    try {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const onAudioCaptured = vi.fn().mockResolvedValue(undefined);
+      const { result } = renderHook(() => useVoiceRecorder({ onAudioCaptured }));
+
+      await act(async () => {
+        await result.current.startRecording();
+      });
+
+      await act(async () => {
+        await result.current.stopRecording();
+      });
+
+      expect(onAudioCaptured).not.toHaveBeenCalled();
+      expect(result.current.errorMessage).toContain('No audio was captured from the microphone');
+      expect(warnSpy).toHaveBeenCalled();
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+    }
+  });
+
+  it('handles unexpected inactive MediaRecorder state on stop without silently skipping buffered audio', async () => {
+    vi.stubGlobal('SpeechRecognition', undefined);
+    vi.stubGlobal('webkitSpeechRecognition', undefined);
+    (window as unknown as { desktopAPI?: { isDesktop: boolean } }).desktopAPI = {
+      isDesktop: true,
+    };
+
+    try {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const onAudioCaptured = vi.fn().mockResolvedValue(undefined);
+      const { result } = renderHook(() => useVoiceRecorder({ onAudioCaptured }));
+
+      // Case 1: Unexpectedly inactive WITH buffered chunks -> must still upload
+      await act(async () => {
+        await result.current.startRecording();
+      });
+      act(() => {
+        createdMediaRecorder?.ondataavailable?.({
+          data: new Blob(['buffered-audio'], { type: 'audio/webm' }),
+        } as unknown as BlobEvent);
+        if (createdMediaRecorder) {
+          createdMediaRecorder.state = 'inactive';
+        }
+      });
+      await act(async () => {
+        await result.current.stopRecording();
+      });
+      expect(onAudioCaptured).toHaveBeenCalledTimes(1);
+      expect(result.current.errorMessage).toBe('');
+
+      // Case 2: Unexpectedly inactive with NO buffered chunks -> visible error feedback
+      await act(async () => {
+        await result.current.startRecording();
+      });
+      act(() => {
+        if (createdMediaRecorder) {
+          createdMediaRecorder.state = 'inactive';
+        }
+      });
+      await act(async () => {
+        await result.current.stopRecording();
+      });
+      expect(result.current.errorMessage).toContain('Audio recorder stopped unexpectedly');
+      expect(warnSpy).toHaveBeenCalled();
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+    }
+  });
+
+  it('uploads complete audio after Pause -> Resume -> Stop in Electron desktop mode', async () => {
+    vi.stubGlobal('SpeechRecognition', undefined);
+    vi.stubGlobal('webkitSpeechRecognition', undefined);
+    (window as unknown as { desktopAPI?: { isDesktop: boolean } }).desktopAPI = {
+      isDesktop: true,
+    };
+
+    try {
+      const onAudioCaptured = vi.fn().mockResolvedValue(undefined);
+      const { result } = renderHook(() => useVoiceRecorder({ onAudioCaptured }));
+
+      await act(async () => {
+        await result.current.startRecording();
+      });
+
+      act(() => {
+        createdMediaRecorder?.ondataavailable?.({
+          data: new Blob(['part1-'], { type: 'audio/webm' }),
+        } as unknown as BlobEvent);
+        result.current.pauseRecording();
+      });
+      expect(result.current.isPaused).toBe(true);
+
+      act(() => {
+        result.current.resumeRecording();
+        createdMediaRecorder?.ondataavailable?.({
+          data: new Blob(['part2'], { type: 'audio/webm' }),
+        } as unknown as BlobEvent);
+      });
+      expect(result.current.isPaused).toBe(false);
+
+      await act(async () => {
+        await result.current.stopRecording();
+      });
+
+      expect(onAudioCaptured).toHaveBeenCalledTimes(1);
+      expect(onAudioCaptured.mock.calls[0][0].size).toBe('part1-part2'.length);
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+    }
+  });
+
+  it('awaits async onAudioCaptured completion before resolving stopRecording', async () => {
+    vi.stubGlobal('SpeechRecognition', undefined);
+    vi.stubGlobal('webkitSpeechRecognition', undefined);
+
+    let resolveUpload!: () => void;
+    const uploadPromise = new Promise<void>((resolve) => {
+      resolveUpload = resolve;
+    });
+    const onAudioCaptured = vi.fn().mockReturnValue(uploadPromise);
+
+    const { result } = renderHook(() => useVoiceRecorder({ onAudioCaptured }));
+
+    await act(async () => {
+      await result.current.startRecording();
+    });
+
+    act(() => {
+      createdMediaRecorder?.ondataavailable?.({
+        data: new Blob(['recorded-bytes'], { type: 'audio/webm' }),
+      } as unknown as BlobEvent);
+    });
+
+    let stopSettled = false;
+    let stopPromise: Promise<void> | undefined;
+    act(() => {
+      stopPromise = result.current.stopRecording();
+      void stopPromise?.then(() => {
+        stopSettled = true;
+      });
+    });
+
+    expect(stopPromise).toBeInstanceOf(Promise);
+    expect(onAudioCaptured).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    expect(stopSettled).toBe(false);
+
+    await act(async () => {
+      resolveUpload();
+      await stopPromise;
+    });
+
+    expect(stopSettled).toBe(true);
+  });
+
+  it('preserves browser SpeechRecognition when not running in Electron desktop mode', async () => {
+    delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+    const onAudioCaptured = vi.fn();
+
+    const { result } = renderHook(() => useVoiceRecorder({ onAudioCaptured }));
+
+    await act(async () => {
+      await result.current.startRecording();
+    });
+
+    expect(createdRecognition).toBeTruthy();
+    expect(createdRecognition?.start).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      result.current.stopRecording();
+    });
+  });
 });

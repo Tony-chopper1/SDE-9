@@ -53,6 +53,12 @@ export interface WindowContextData {
   window_title: string;
   app_type?: string;
   visible_snippet?: string;
+  url?: string;
+}
+
+export interface ConversationTurnInput {
+  role: 'user' | 'assistant' | 'system';
+  content: string;
 }
 
 export interface ContextSubmissionRequest {
@@ -60,14 +66,60 @@ export interface ContextSubmissionRequest {
   application?: string;
   window_title?: string;
   user_query?: string;
+  user_question?: string;
   screen_context?: string;
   active_window?: WindowContextData;
+  active_application?: WindowContextData;
+  screenshot_base64?: string;
+  screenshot_mime_type?: 'image/jpeg' | 'image/png' | 'image/webp';
+  screenshot_consent_granted?: boolean;
+  conversation_context?: ConversationTurnInput[];
 }
 
 export interface ContextSubmissionData {
   context_id: string;
   status: string;
   relevant_context?: string;
+  session_id?: string;
+  application_identification?: {
+    app_name: string;
+    window_title: string;
+    app_type: string;
+    available: boolean;
+  };
+  screen_understanding?: string;
+  detected_issue?: string | null;
+  explanation?: string;
+  suggested_solution?: string | null;
+  proposed_actions?: string[];
+  confidence?: number;
+  insufficient_evidence?: boolean;
+  uncertainty_reason?: string | null;
+  provider?: string;
+  model_name?: string;
+  mock_mode?: boolean;
+  prompt_injection_detected?: boolean;
+  requires_approval?: boolean;
+  actions_executed?: boolean;
+}
+
+export interface STTTranscribePayload {
+  session_id?: string;
+  audio_base64: string;
+  mime_type?: string;
+  phrase_index?: number;
+  language?: string;
+}
+
+export interface STTTranscribeData {
+  text: string;
+  segments: TranscriptSegment[];
+  confidence: number;
+  provider: string;
+  model_name: string;
+  is_fallback: boolean;
+  mock_mode: boolean;
+  received_bytes: number;
 }
 
 export interface ApprovalDecisionSubmitPayload {
@@ -315,6 +367,36 @@ export class TypedVoicebotClient {
       },
       timestamp: Date.now(),
     };
+  }
+
+  public async revokeContext(
+    sessionId: string
+  ): Promise<StandardResponse<{ session_id: string; status: string; retained_screenshots: number }>> {
+    const res = await fetch(`${this.baseUrl}/context/${encodeURIComponent(sessionId)}/revoke`, {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'Revoke context failed'));
+    }
+    return (await res.json()) as StandardResponse<{
+      session_id: string;
+      status: string;
+      retained_screenshots: number;
+    }>;
+  }
+
+  public async transcribeAudio(
+    payload: STTTranscribePayload
+  ): Promise<StandardResponse<STTTranscribeData>> {
+    const res = await fetch(`${this.baseUrl}/stt/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'Speech transcription failed'));
+    }
+    return (await res.json()) as StandardResponse<STTTranscribeData>;
   }
 
   public async listSessionApprovals(
