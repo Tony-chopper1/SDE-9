@@ -21,6 +21,8 @@ from backend.api.sessions import router as session_router
 from backend.api.events import router as event_router
 from backend.api.pipeline import router as pipeline_router
 from backend.api.approvals import router as approvals_router
+from backend.api.context import router as context_router
+from backend.api.stt import router as stt_router
 from backend.schemas.api_schemas import (
     StandardResponse,
     APIError,
@@ -250,6 +252,8 @@ app.include_router(session_router)
 app.include_router(event_router)
 app.include_router(pipeline_router)
 app.include_router(approvals_router)
+app.include_router(context_router)
+app.include_router(stt_router)
 
 
 def get_component_health():

@@ -551,6 +551,62 @@ class ContextBuilderConfig(BaseModel):
     relevance_threshold: float = Field(default=0.05, ge=0.0, le=1.0, description="Minimum relevance score for context inclusion.")
 
 
+class DesktopAnalysisResult(BaseModel):
+    """Structured grounded visual + contextual desktop analysis returned in Phase 4 (advisory only)."""
+    model_config = ConfigDict(extra="ignore")
+
+    application_identified: str = Field(
+        default="Unknown Application",
+        description="Identified foreground application name.",
+    )
+    screen_understanding: str = Field(
+        default="",
+        description="Grounded description of what is visible in the active window or screenshot.",
+    )
+    detected_issue: Optional[str] = Field(
+        default=None,
+        description="Error, warning, blocker, or UI state detected on screen if present.",
+    )
+    explanation: str = Field(
+        default="",
+        description="Natural-language explanation answering the user's question.",
+    )
+    suggested_solution: Optional[str] = Field(
+        default=None,
+        description="Recommended fix or next step for the user (never auto-executed in Phase 4).",
+    )
+    proposed_actions: List[str] = Field(
+        default_factory=list,
+        description="Advisory list of suggested actions for future Phase 5 approval.",
+    )
+    confidence: float = Field(
+        default=0.85,
+        ge=0.0,
+        le=1.0,
+        description="Calibrated confidence score (0.0 to 1.0).",
+    )
+    insufficient_evidence: bool = Field(
+        default=False,
+        description="True when captured screen/context lacks sufficient information for a grounded answer.",
+    )
+    uncertainty_reason: Optional[str] = Field(
+        default=None,
+        description="Explanation of missing evidence when confidence is low or evidence is insufficient.",
+    )
+    provider: str = Field(
+        default="mock",
+        description="Vision reasoning provider used ('openai_compatible', 'ollama', 'mock', or 'mock_fallback').",
+    )
+    model_name: str = Field(
+        default="mock-vision-v1",
+        description="Underlying vision/LLM model identifier.",
+    )
+    prompt_injection_detected: bool = Field(
+        default=False,
+        description="True if untrusted prompt-injection patterns were detected and neutralized.",
+    )
+
+
 __all__ = [
     "WindowContext",
     "SourceReference",
@@ -567,4 +623,5 @@ __all__ = [
     "LLMResponse",
     "CaptureConfig",
     "ContextBuilderConfig",
+    "DesktopAnalysisResult",
 ]
