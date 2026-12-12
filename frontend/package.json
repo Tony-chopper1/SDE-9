@@ -110,7 +110,8 @@
       }
     },
     "deb": {
-      "packageName": "emerald-vortex"
+      "packageName": "emerald-vortex",
+      "artifactName": "emerald-vortex_${version}_${arch}.${ext}"
     }
   },
   "dependencies": {
