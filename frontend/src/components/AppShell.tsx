@@ -1,6 +1,7 @@
 import React, { ReactNode } from 'react';
 import { EngineStatusPanel, EngineStatusData } from './EngineStatusPanel';
 import { EventStreamStatus } from '../api_client';
+import { MicPermissionState } from '../types/speech';
 
 export interface AppShellProps {
   children: ReactNode;
@@ -9,6 +10,13 @@ export interface AppShellProps {
   serviceOnline?: boolean;
   engineStatus?: EngineStatusData;
   streamStatus?: EventStreamStatus;
+  isMockMode?: boolean;
+  micPermission?: MicPermissionState;
+  isScreenContextEnabled?: boolean;
+  onToggleScreenContext?: (enabled: boolean) => void;
+  voiceReplyEnabled?: boolean;
+  onToggleVoiceReply?: () => void;
+  onOpenMiniHud?: () => void;
 }
 
 export const AppShell: React.FC<AppShellProps> = ({
@@ -18,6 +26,13 @@ export const AppShell: React.FC<AppShellProps> = ({
   serviceOnline = true,
   engineStatus,
   streamStatus,
+  isMockMode = false,
+  micPermission = 'prompt',
+  isScreenContextEnabled = false,
+  onToggleScreenContext,
+  voiceReplyEnabled = false,
+  onToggleVoiceReply,
+  onOpenMiniHud,
 }) => {
   return (
     <div className="saas-app-shell">
@@ -34,7 +49,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
           <div className="brand-text">
             <span className="brand-name">AcademiaAI</span>
-            <span className="brand-sub">Voice Co-Pilot</span>
+            <span className="brand-sub">// JARVIS HUD</span>
           </div>
         </div>
 
@@ -87,6 +102,49 @@ export const AppShell: React.FC<AppShellProps> = ({
         {/* Engine Status Panel */}
         <EngineStatusPanel status={engineStatus} />
 
+        {/* Synced Sidebar Permissions Telemetry */}
+        <section className="sidebar-permissions-card" aria-label="Permissions">
+          <h3 className="engine-status-label">PERMISSIONS</h3>
+          <div className="permissions-rows">
+            <div className="permission-row">
+              <span className="permission-name">Microphone</span>
+              <span className={`permission-value perm-${micPermission}`}>
+                {micPermission.toUpperCase()}
+              </span>
+            </div>
+
+            {onToggleScreenContext && (
+              <div className="permission-row">
+                <span className="permission-name">Screen Context (Alt+C)</span>
+                <button
+                  type="button"
+                  className={`permission-toggle-pill ${isScreenContextEnabled ? 'is-on' : 'is-off'}`}
+                  aria-pressed={isScreenContextEnabled}
+                  aria-label={`Sidebar screen context permission: ${isScreenContextEnabled ? 'ON' : 'OFF'}`}
+                  onClick={() => onToggleScreenContext(!isScreenContextEnabled)}
+                >
+                  {isScreenContextEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            )}
+
+            {onToggleVoiceReply && (
+              <div className="permission-row">
+                <span className="permission-name">Voice Barge-in</span>
+                <button
+                  type="button"
+                  className={`permission-toggle-pill ${voiceReplyEnabled ? 'is-on' : 'is-off'}`}
+                  aria-pressed={voiceReplyEnabled}
+                  aria-label={`Voice barge-in replies: ${voiceReplyEnabled ? 'ON' : 'OFF'}`}
+                  onClick={onToggleVoiceReply}
+                >
+                  {voiceReplyEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+
         <div className="sidebar-footer">
           <div className="user-profile-badge">
             <div className="avatar-circle" aria-hidden="true">
@@ -94,7 +152,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             </div>
             <div className="profile-details">
               <span className="profile-name">Academia User</span>
-              <span className="profile-role">Standard Workspace</span>
+              <span className="profile-role">Emerald Vortex HUD</span>
             </div>
           </div>
         </div>
@@ -114,6 +172,36 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
 
           <div className="topbar-actions">
+            {/* Hotkey Reference Pills */}
+            <div className="topbar-hotkeys" aria-label="Keyboard shortcuts">
+              <kbd className="hotkey-chip" title="Start or Stop Recording">Alt+R</kbd>
+              <kbd className="hotkey-chip" title="Pause or Resume Recording">Alt+P</kbd>
+              <kbd className="hotkey-chip" title="Toggle Screen Context">Alt+C</kbd>
+              <kbd className="hotkey-chip" title="Dismiss Approval Dialog">Esc</kbd>
+            </div>
+
+            {isMockMode && (
+              <span
+                className="topbar-mock-pill"
+                role="status"
+                aria-label="Mock Demo Mode Active"
+              >
+                MOCK DEMO MODE
+              </span>
+            )}
+
+            {onOpenMiniHud && (
+              <button
+                type="button"
+                className="minimize-hud-btn"
+                onClick={onOpenMiniHud}
+                aria-label="Minimize to Mini-HUD"
+                title="Float Mini-HUD orb and compact transcript overlay"
+              >
+                <span aria-hidden="true">⤢</span> Minimize to Mini-HUD
+              </button>
+            )}
+
             {streamStatus && (
               <div
                 className={`stream-status-pill status-${streamStatus.toLowerCase()}`}
@@ -147,10 +235,10 @@ export const AppShell: React.FC<AppShellProps> = ({
 
         <footer className="app-footer" role="contentinfo">
           <span className="footer-copyright">
-            © {new Date().getFullYear()} AcademiaAI · AI Voice Co-Pilot
+            © {new Date().getFullYear()} AcademiaAI · Emerald Vortex Co-Pilot
           </span>
           <span className="footer-standard">
-            Enterprise Voice Interface · WCAG 2.1 AA Compliant
+            Tactical Voice HUD · WCAG 2.1 AA Compliant
           </span>
         </footer>
       </div>

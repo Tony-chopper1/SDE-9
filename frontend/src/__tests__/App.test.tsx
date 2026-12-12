@@ -1583,4 +1583,77 @@ describe('App Component', () => {
       );
     });
   });
+
+  it('appends live SSE transcript.final segments to TranscriptTimeline and submits inline commands to /pipeline/process', async () => {
+    render(<App />);
+
+    const startBtn = screen.getByRole('button', { name: 'Start Voice Capture' });
+    fireEvent.click(startBtn);
+
+    await waitFor(() => {
+      expect(MockEventSource.instances.length).toBeGreaterThan(0);
+    });
+
+    const stream = MockEventSource.instances[0];
+    act(() => {
+      stream.simulateEvent('transcript.final', {
+        event_id: 'evt-tr-final-1',
+        event_type: 'transcript.final',
+        schema_version: '1.0',
+        session_id: 'test-session-uuid-1234',
+        timestamp: '2026-11-15T12:00:05Z',
+        producer: 'speech_to_text',
+        payload: {
+          text: 'Search logs for KeyError',
+          segments: [
+            {
+              id: 'seg-sse-1',
+              text: 'Search logs for KeyError',
+              confidence: 0.94,
+              start_time: 1,
+              end_time: 3,
+              is_final: true,
+            },
+          ],
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Search logs for KeyError')).toBeTruthy();
+    });
+
+    // Submit command through Studio command input -> POST /pipeline/process
+    const cmdInput = screen.getByLabelText('Studio command input');
+    fireEvent.change(cmdInput, { target: { value: 'Summarize errors' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Run pipeline command' }));
+
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('/pipeline/process'),
+        expect.objectContaining({ method: 'POST' })
+      );
+    });
+  });
+
+  it('switches cleanly between Expanded Studio and Floating Mini-HUD modes while preserving privacy default', async () => {
+    render(<App />);
+
+    const minimizeBtn = screen.getByRole('button', { name: 'Minimize to Mini-HUD' });
+    fireEvent.click(minimizeBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('complementary', { name: 'Emerald Vortex Mini-HUD' })).toBeTruthy();
+      expect(screen.getByText('AcademiaAI // Emerald Vortex Mini-HUD')).toBeTruthy();
+      expect(screen.queryByText(/reading screen/i)).toBeNull();
+    });
+
+    const expandBtn = screen.getByRole('button', { name: 'Expand to Full Studio' });
+    fireEvent.click(expandBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Recording Studio' })).toBeTruthy();
+      expect(screen.queryByRole('complementary', { name: 'Emerald Vortex Mini-HUD' })).toBeNull();
+    });
+  });
 });

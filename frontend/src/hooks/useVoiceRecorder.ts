@@ -12,6 +12,8 @@ import {
 interface WindowWithSpeech extends Window {
   SpeechRecognition?: ISpeechRecognitionConstructor;
   webkitSpeechRecognition?: ISpeechRecognitionConstructor;
+  AudioContext?: typeof AudioContext;
+  webkitAudioContext?: typeof AudioContext;
 }
 
 interface UseVoiceRecorderOptions {
@@ -27,6 +29,7 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
   const [liveRevision, setLiveRevision] = useState(0);
   const [currentSegment, setCurrentSegment] = useState<LiveTranscriptSegment | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
+  const [micAmplitude, setMicAmplitude] = useState(0);
   const [micPermission, setMicPermission] = useState<MicPermissionState>(() => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       return 'unsupported';
@@ -52,6 +55,80 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
   const currentSegmentIdRef = useRef('');
   const sessionStartTimeRef = useRef(0);
   const currentSegmentStartTimeRef = useRef(0);
+
+  // AudioContext + AnalyserNode for reactive Emerald Vortex Orb amplitude
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const amplitudeRafRef = useRef<number | null>(null);
+
+  const stopAmplitudeMeter = useCallback(() => {
+    if (amplitudeRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(amplitudeRafRef.current);
+      amplitudeRafRef.current = null;
+    }
+    if (audioContextRef.current) {
+      try {
+        void audioContextRef.current.close();
+      } catch {
+        // ignore AudioContext close errors
+      }
+      audioContextRef.current = null;
+      analyserRef.current = null;
+    }
+    setMicAmplitude(0);
+  }, []);
+
+  const startAmplitudeMeter = useCallback(
+    (stream: MediaStream) => {
+      stopAmplitudeMeter();
+      if (typeof window === 'undefined') return;
+      const win = window as unknown as WindowWithSpeech;
+      const AudioCtx = win.AudioContext || win.webkitAudioContext;
+      if (!AudioCtx) return;
+
+      try {
+        const ctx = new AudioCtx();
+        if (typeof ctx.createMediaStreamSource !== 'function' || typeof ctx.createAnalyser !== 'function') {
+          void ctx.close();
+          return;
+        }
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 128;
+        source.connect(analyser);
+
+        audioContextRef.current = ctx;
+        analyserRef.current = analyser;
+
+        const dataArray = new Uint8Array(analyser.frequencyBinCount);
+        const sample = () => {
+          if (!analyserRef.current || isPausedRef.current) {
+            setMicAmplitude(0);
+            return;
+          }
+          analyserRef.current.getByteTimeDomainData(dataArray);
+          let sumSq = 0;
+          for (let i = 0; i < dataArray.length; i++) {
+            const norm = (dataArray[i] - 128) / 128;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / Math.max(1, dataArray.length));
+          const level = Math.min(1, Math.max(0, rms * 3.2));
+          setMicAmplitude(Number(level.toFixed(2)));
+          if (typeof requestAnimationFrame === 'function') {
+            amplitudeRafRef.current = requestAnimationFrame(sample);
+          }
+        };
+
+        if (typeof requestAnimationFrame === 'function') {
+          amplitudeRafRef.current = requestAnimationFrame(sample);
+        }
+      } catch {
+        // Ignore AudioContext setup failures (e.g. headless browser restrictions)
+      }
+    },
+    [stopAmplitudeMeter]
+  );
 
   // Sync with browser Permissions API when available
   useEffect(() => {
@@ -104,11 +181,12 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
 
   // Stop active media stream tracks
   const cleanupStream = useCallback(() => {
+    stopAmplitudeMeter();
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((track) => track.stop());
       mediaStreamRef.current = null;
     }
-  }, []);
+  }, [stopAmplitudeMeter]);
 
   // Helper to instantiate and start SpeechRecognition safely
   const startSpeechRecognition = useCallback(() => {
@@ -249,6 +327,7 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       mediaStreamRef.current = stream;
       setMicPermission('granted');
+      startAmplitudeMeter(stream);
 
       // Initialize MediaRecorder
       if (typeof MediaRecorder !== 'undefined') {
@@ -285,7 +364,7 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
         : 'Unable to access microphone. Please verify permissions.';
       setErrorMessage(message);
     }
-  }, [cleanupStream, startSpeechRecognition]);
+  }, [cleanupStream, startAmplitudeMeter, startSpeechRecognition]);
 
   const pauseRecording = useCallback(() => {
     if (recordingState !== 'recording') return;
@@ -316,6 +395,10 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
     isPausedRef.current = false;
     setRecordingState('recording');
 
+    if (mediaStreamRef.current) {
+      startAmplitudeMeter(mediaStreamRef.current);
+    }
+
     // Resume MediaRecorder where supported
     if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'paused') {
       if (typeof mediaRecorderRef.current.resume === 'function') {
@@ -325,7 +408,7 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
 
     // Restart SpeechRecognition
     startSpeechRecognition();
-  }, [recordingState, startSpeechRecognition]);
+  }, [recordingState, startAmplitudeMeter, startSpeechRecognition]);
 
   const stopRecording = useCallback(() => {
     isPausedRef.current = false;
@@ -380,6 +463,7 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
     errorMessage,
     setErrorMessage,
     micPermission,
+    micAmplitude,
     startRecording,
     stopRecording,
     pauseRecording,

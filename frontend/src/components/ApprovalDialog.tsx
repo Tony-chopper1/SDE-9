@@ -7,6 +7,7 @@ export interface ApprovalDialogProps {
   associatedPlan?: ActionPlan | null;
   isDemo?: boolean;
   liveApprovalEnabled?: boolean;
+  decisionError?: string | null;
   onApprove: (requestId: string, reason?: string) => void;
   onReject: (requestId: string, reason?: string) => void;
   onClose: () => void;
@@ -19,6 +20,7 @@ export const ApprovalDialog: React.FC<ApprovalDialogProps> = ({
   associatedPlan,
   isDemo = false,
   liveApprovalEnabled = false,
+  decisionError = null,
   onApprove,
   onReject,
   onClose,
@@ -303,6 +305,13 @@ export const ApprovalDialog: React.FC<ApprovalDialogProps> = ({
                   halt. Approving records your authorized sign-off in the session state.
                 </>
               )}
+            </div>
+          )}
+
+          {/* Backend Error (409 Conflict / 410 Expired) */}
+          {decisionError && (
+            <div className="approval-error-banner" role="alert">
+              {decisionError}
             </div>
           )}
 

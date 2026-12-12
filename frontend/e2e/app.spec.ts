@@ -334,4 +334,28 @@ test('should support keyboard navigation through interactive controls', async ({
     await expect(page.locator(':focus')).toBeVisible();
   }
 });
+
+test('should switch between Expanded Studio and Floating Mini-HUD with zero axe violations', async ({ page }) => {
+  await page.getByRole('button', { name: 'Minimize to Mini-HUD' }).click();
+
+  const miniHud = page.getByRole('complementary', { name: 'Emerald Vortex Mini-HUD' });
+  await expect(miniHud).toBeVisible();
+  await expect(page.getByText('AcademiaAI // Emerald Vortex Mini-HUD')).toBeVisible();
+
+  const miniScan = await new AxeBuilder({ page }).analyze();
+  expect(
+    miniScan.violations,
+    JSON.stringify(miniScan.violations, null, 2)
+  ).toEqual([]);
+
+  // Collapse to orb-only and reopen bubble
+  await page.getByRole('button', { name: 'Minimize to orb only' }).click();
+  await expect(page.getByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeHidden();
+  await page.getByRole('button', { name: 'Open Mini-HUD transcript bubble' }).click();
+  await expect(page.getByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeVisible();
+
+  // Expand back to Full Studio
+  await page.getByRole('button', { name: 'Expand to Full Studio' }).click();
+  await expect(page.getByRole('heading', { name: 'Recording Studio' })).toBeVisible();
+});
 });

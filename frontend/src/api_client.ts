@@ -1,8 +1,14 @@
+import { ActionPlan, ApprovalRequest, WorkflowAuditSummary } from './types/workflow';
+
 export interface APIErrorDetail {
   code: string;
-  message: string;
-  request_id: string;
+  message?: string;
+  message_safe_for_user?: string;
+  retryable?: boolean;
+  correlation_id?: string;
+  request_id?: string;
   details?: Record<string, unknown>;
+  details_redacted?: Record<string, unknown> | null;
 }
 
 export interface StandardResponse<T> {
@@ -143,6 +149,26 @@ export interface EventStreamSubscriptionOptions {
 export class TypedVoicebotClient {
   constructor(private baseUrl: string = 'http://localhost:8000/api/v1') {}
 
+  private async buildHttpErrorMessage(res: Response, baseMessage: string): Promise<string> {
+    const prefix = `${baseMessage} with HTTP ${res.status}`;
+    if (typeof res.json !== 'function') {
+      return prefix;
+    }
+    try {
+      const body = (await res.json()) as {
+        error?: { message_safe_for_user?: string; message?: string };
+        detail?: string;
+      } | null;
+      const detail =
+        body?.error?.message_safe_for_user ??
+        body?.error?.message ??
+        (typeof body?.detail === 'string' ? body.detail : undefined);
+      return detail ? `${prefix}: ${detail}` : prefix;
+    } catch {
+      return prefix;
+    }
+  }
+
   public getBaseUrl(): string {
     return this.baseUrl;
   }
@@ -150,7 +176,7 @@ export class TypedVoicebotClient {
   public async checkHealth(): Promise<StandardResponse<HealthData>> {
     const res = await fetch(`${this.baseUrl}/health`);
     if (!res.ok) {
-      throw new Error(`Health check failed with HTTP ${res.status}`);
+      throw new Error(await this.buildHttpErrorMessage(res, 'Health check failed'));
     }
     return (await res.json()) as StandardResponse<HealthData>;
   }
@@ -162,7 +188,7 @@ export class TypedVoicebotClient {
       body: JSON.stringify(userId ? { user_id: userId } : {}),
     });
     if (!res.ok) {
-      throw new Error(`Create session failed with HTTP ${res.status}`);
+      throw new Error(await this.buildHttpErrorMessage(res, 'Create session failed'));
     }
     const json = (await res.json()) as Record<string, unknown>;
     // Normalize if backend returned direct SessionResponse or wrapped StandardResponse
@@ -180,6 +206,75 @@ export class TypedVoicebotClient {
     return json as unknown as StandardResponse<SessionData>;
   }
 
+  private normalizeSessionResponse(json: Record<string, unknown>): StandardResponse<SessionData> {
+    if (json.session_id && !json.data) {
+      return {
+        success: true,
+        data: {
+          session_id: String(json.session_id),
+          status: String(json.status || 'active'),
+          created_at: typeof json.created_at === 'number' ? json.created_at : Date.now(),
+        },
+        timestamp: Date.now(),
+      };
+    }
+    return json as unknown as StandardResponse<SessionData>;
+  }
+
+  public async pauseSession(
+    sessionId: string,
+    idempotencyKey?: string
+  ): Promise<StandardResponse<SessionData>> {
+    const headers: Record<string, string> = {};
+    if (idempotencyKey) {
+      headers['Idempotency-Key'] = idempotencyKey;
+    }
+    const res = await fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/pause`, {
+      method: 'POST',
+      headers,
+    });
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'Pause session failed'));
+    }
+    return this.normalizeSessionResponse((await res.json()) as Record<string, unknown>);
+  }
+
+  public async resumeSession(
+    sessionId: string,
+    idempotencyKey?: string
+  ): Promise<StandardResponse<SessionData>> {
+    const headers: Record<string, string> = {};
+    if (idempotencyKey) {
+      headers['Idempotency-Key'] = idempotencyKey;
+    }
+    const res = await fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/resume`, {
+      method: 'POST',
+      headers,
+    });
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'Resume session failed'));
+    }
+    return this.normalizeSessionResponse((await res.json()) as Record<string, unknown>);
+  }
+
+  public async stopSession(
+    sessionId: string,
+    idempotencyKey?: string
+  ): Promise<StandardResponse<SessionData>> {
+    const headers: Record<string, string> = {};
+    if (idempotencyKey) {
+      headers['Idempotency-Key'] = idempotencyKey;
+    }
+    const res = await fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/stop`, {
+      method: 'POST',
+      headers,
+    });
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'Stop session failed'));
+    }
+    return this.normalizeSessionResponse((await res.json()) as Record<string, unknown>);
+  }
+
   public async sendChatMessage(sessionId: string, message: string): Promise<StandardResponse<ChatResponseData>> {
     const res = await fetch(`${this.baseUrl}/ai/chat`, {
       method: 'POST',
@@ -187,7 +282,7 @@ export class TypedVoicebotClient {
       body: JSON.stringify({ session_id: sessionId, message }),
     });
     if (!res.ok) {
-      throw new Error(`Send chat message failed with HTTP ${res.status}`);
+      throw new Error(await this.buildHttpErrorMessage(res, 'Send chat message failed'));
     }
     return (await res.json()) as StandardResponse<ChatResponseData>;
   }
@@ -201,7 +296,7 @@ export class TypedVoicebotClient {
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      throw new Error(`Submit context failed with HTTP ${res.status}`);
+      throw new Error(await this.buildHttpErrorMessage(res, 'Submit context failed'));
     }
     return (await res.json()) as StandardResponse<ContextSubmissionData>;
   }
@@ -222,6 +317,16 @@ export class TypedVoicebotClient {
     };
   }
 
+  public async listSessionApprovals(
+    sessionId: string
+  ): Promise<StandardResponse<ApprovalRequest[]>> {
+    const res = await fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/approvals`);
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'List session approvals failed'));
+    }
+    return (await res.json()) as StandardResponse<ApprovalRequest[]>;
+  }
+
   public async submitApprovalDecision(
     requestId: string,
     decision: 'APPROVED' | 'REJECTED',
@@ -240,9 +345,54 @@ export class TypedVoicebotClient {
       body: JSON.stringify(body),
     });
     if (!res.ok) {
-      throw new Error(`Approval decision failed with HTTP ${res.status}`);
+      throw new Error(await this.buildHttpErrorMessage(res, 'Approval decision failed'));
     }
     return (await res.json()) as StandardResponse<ApprovalDecisionResponseData>;
+  }
+
+  public async getWorkflowPlan(planId: string): Promise<StandardResponse<ActionPlan>> {
+    const res = await fetch(`${this.baseUrl}/workflows/${encodeURIComponent(planId)}`);
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'Get workflow plan failed'));
+    }
+    return (await res.json()) as StandardResponse<ActionPlan>;
+  }
+
+  public async getWorkflowAudit(planId: string): Promise<StandardResponse<WorkflowAuditSummary>> {
+    const res = await fetch(`${this.baseUrl}/workflows/${encodeURIComponent(planId)}/audit`);
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'Get workflow audit failed'));
+    }
+    return (await res.json()) as StandardResponse<WorkflowAuditSummary>;
+  }
+
+  public async resumeWorkflow(planId: string): Promise<StandardResponse<ActionPlan>> {
+    const res = await fetch(`${this.baseUrl}/workflows/${encodeURIComponent(planId)}/resume`, {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'Resume workflow failed'));
+    }
+    return (await res.json()) as StandardResponse<ActionPlan>;
+  }
+
+  public async retryWorkflowStep(
+    planId: string,
+    stepId: string,
+    newParameters?: Record<string, unknown>
+  ): Promise<StandardResponse<ActionPlan>> {
+    const res = await fetch(
+      `${this.baseUrl}/workflows/${encodeURIComponent(planId)}/steps/${encodeURIComponent(stepId)}/retry`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: newParameters ? JSON.stringify({ new_parameters: newParameters }) : undefined,
+      }
+    );
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'Retry workflow step failed'));
+    }
+    return (await res.json()) as StandardResponse<ActionPlan>;
   }
 
   public async processPipeline(
@@ -254,7 +404,7 @@ export class TypedVoicebotClient {
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      throw new Error(`Pipeline processing failed with HTTP ${res.status}`);
+      throw new Error(await this.buildHttpErrorMessage(res, 'Pipeline processing failed'));
     }
     return (await res.json()) as StandardResponse<PipelineProcessResponseData>;
   }

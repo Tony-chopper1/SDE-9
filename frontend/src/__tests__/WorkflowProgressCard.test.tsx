@@ -313,4 +313,68 @@ describe('WorkflowProgressCard Component', () => {
 
     expect(handleClear).toHaveBeenCalledTimes(1);
   });
+
+  it('supports live trace Resume, Retry Step, redacted preview, and Audit Trail drawer when liveBackendEnabled', () => {
+    const onResumePlan = vi.fn();
+    const onRetryStep = vi.fn();
+    const onLoadAudit = vi.fn();
+
+    const failedPlan: ActionPlan = {
+      plan_id: 'plan-live-fail',
+      session_id: 'session-456',
+      goal: 'Recover failed workspace script',
+      steps: [
+        {
+          id: 'step-fail-1',
+          step_number: 1,
+          description: 'Run deployment check',
+          tool_name: 'file.read',
+          safety_level: 'A',
+          status: 'failed',
+          parameters: { path: 'app.py', api_key: 'super-secret-value' },
+          error: 'Temporary IO timeout',
+        },
+      ],
+      current_step_index: 0,
+      overall_safety_level: 'A',
+      requires_approval: false,
+      status: 'FAILED',
+      created_at: 1731670000,
+    };
+
+    render(
+      <WorkflowProgressCard
+        plan={failedPlan}
+        isDemoPlan={false}
+        liveBackendEnabled={true}
+        auditSummary={{
+          plan_id: 'plan-live-fail',
+          session_id: 'session-456',
+          status: 'FAILED',
+          decision_audit_trail: [
+            { decision: 'APPROVED', reason: 'Verified by operator', timestamp: 1731670010 },
+          ],
+          step_audit_trail: [],
+          checkpoints: [],
+        }}
+        onResumePlan={onResumePlan}
+        onRetryStep={onRetryStep}
+        onLoadAudit={onLoadAudit}
+      />
+    );
+
+    // Sensitive parameter values are redacted in step preview
+    expect(screen.getByText(/"api_key":"\[REDACTED\]"/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Resume workflow from checkpoint' }));
+    expect(onResumePlan).toHaveBeenCalledWith('plan-live-fail');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry step 1' }));
+    expect(onRetryStep).toHaveBeenCalledWith('plan-live-fail', 'step-fail-1');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Toggle workflow audit trail' }));
+    expect(onLoadAudit).toHaveBeenCalledWith('plan-live-fail');
+    expect(screen.getByRole('region', { name: 'Workflow Audit Trail' })).toBeTruthy();
+    expect(screen.getByText(/Verified by operator/)).toBeTruthy();
+  });
 });

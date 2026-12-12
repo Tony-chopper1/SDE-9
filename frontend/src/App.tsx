@@ -6,6 +6,7 @@ import { SessionHistory } from './components/SessionHistory';
 import { ContextSourcePanel } from './components/ContextSourcePanel';
 import { WorkflowProgressCard } from './components/WorkflowProgressCard';
 import { ApprovalDialog } from './components/ApprovalDialog';
+import { MiniHudOverlay } from './components/MiniHudOverlay';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   TranscriptSegment,
@@ -19,6 +20,7 @@ import {
   WorkflowPlanPayload,
   WorkflowStepUpdatePayload,
   ApprovalRequest,
+  WorkflowAuditSummary,
 } from './types/workflow';
 import { useVoiceRecorder } from './hooks/useVoiceRecorder';
 import { EngineStatusData } from './components/EngineStatusPanel';
@@ -59,11 +61,21 @@ export const AppContent: React.FC = () => {
   // Week 3 D19: Human-in-the-Loop Approval & Rejection UI State
   const [activeApprovalRequest, setActiveApprovalRequest] = useState<ApprovalRequest | null>(null);
   const [isApprovalDialogOpen, setIsApprovalDialogOpen] = useState<boolean>(false);
+  const [approvalDecisionError, setApprovalDecisionError] = useState<string | null>(null);
   const [, setDecidedRequestIds] = useState<Set<string>>(new Set());
   const decidedRequestIdsRef = useRef<Set<string>>(new Set());
   const activePlanRef = useRef<ActionPlan | null>(null);
   const backendSessionIdRef = useRef<string | null>(null);
   const isDemoPlanRef = useRef<boolean>(false);
+
+  // Week 4: Dual-Mode Emerald Vortex HUD, Pipeline Command & Speech Barge-In State
+  const [hudMode, setHudMode] = useState<'studio' | 'mini'>('studio');
+  const [assistantReply, setAssistantReply] = useState<string | null>(null);
+  const [isSubmittingCommand, setIsSubmittingCommand] = useState<boolean>(false);
+  const [voiceReplyEnabled, setVoiceReplyEnabled] = useState<boolean>(false);
+  const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
+  const [auditSummary, setAuditSummary] = useState<WorkflowAuditSummary | null>(null);
+  const [isAuditLoading, setIsAuditLoading] = useState<boolean>(false);
 
   useEffect(() => {
     activePlanRef.current = activePlan;
@@ -200,6 +212,7 @@ export const AppContent: React.FC = () => {
     errorMessage,
     setErrorMessage,
     micPermission,
+    micAmplitude,
     startRecording,
     stopRecording,
     pauseRecording,
@@ -207,6 +220,51 @@ export const AppContent: React.FC = () => {
   } = useVoiceRecorder({
     onSessionComplete: handleSessionComplete,
   });
+
+  // Stop speechSynthesis immediately (Barge-In)
+  const stopSpeaking = useCallback(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore speechSynthesis cancel failures
+      }
+    }
+    setIsSpeaking(false);
+  }, []);
+
+  const speakAssistantReply = useCallback(
+    (text: string) => {
+      if (!voiceReplyEnabled || !text.trim()) return;
+      if (
+        typeof window === 'undefined' ||
+        !('speechSynthesis' in window) ||
+        !window.speechSynthesis ||
+        typeof SpeechSynthesisUtterance === 'undefined'
+      ) {
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.onstart = () => setIsSpeaking(true);
+        utterance.onend = () => setIsSpeaking(false);
+        utterance.onerror = () => setIsSpeaking(false);
+        setIsSpeaking(true);
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        setIsSpeaking(false);
+      }
+    },
+    [voiceReplyEnabled]
+  );
+
+  // Stop speaking automatically if user starts capturing voice (automatic barge-in)
+  useEffect(() => {
+    if (recordingState === 'recording' && isSpeaking) {
+      stopSpeaking();
+    }
+  }, [recordingState, isSpeaking, stopSpeaking]);
 
   // Selected session lookup
   const selectedSession = useMemo(() => {
@@ -235,6 +293,63 @@ export const AppContent: React.FC = () => {
           onEvent: (event: EventEnvelope) => {
             if (event.event_type === 'session.status' && event.payload?.status) {
               setBackendSessionStatus(String(event.payload.status));
+            } else if (
+              (event.event_type === 'transcript.segment' || event.event_type === 'transcript.final') &&
+              event.payload
+            ) {
+              const p = event.payload as {
+                text?: string;
+                segments?: TranscriptSegment[];
+                segment?: TranscriptSegment;
+                id?: string;
+                confidence?: number;
+                start_time?: number;
+                end_time?: number;
+                is_final?: boolean;
+              };
+              const incomingList: TranscriptSegment[] = Array.isArray(p.segments) && p.segments.length > 0
+                ? p.segments
+                : p.segment
+                  ? [p.segment]
+                  : p.text
+                    ? [
+                        {
+                          id: p.id || `sse-seg-${event.event_id || Date.now()}`,
+                          text: p.text,
+                          confidence: typeof p.confidence === 'number' ? p.confidence : 0.96,
+                          start_time: typeof p.start_time === 'number' ? p.start_time : 0,
+                          end_time: typeof p.end_time === 'number' ? p.end_time : 1,
+                          is_final:
+                            event.event_type === 'transcript.final' ? true : p.is_final ?? true,
+                          revision: 1,
+                        },
+                      ]
+                    : [];
+
+              if (incomingList.length > 0) {
+                setSegments((prev) => {
+                  const next = [...prev];
+                  for (const item of incomingList) {
+                    const idx = next.findIndex((existing) => existing.id === item.id);
+                    if (idx >= 0) {
+                      next[idx] = { ...next[idx], ...item };
+                    } else {
+                      next.push({
+                        ...item,
+                        start_time:
+                          typeof item.start_time === 'number' && item.start_time > 0
+                            ? item.start_time
+                            : next.length * 2,
+                        end_time:
+                          typeof item.end_time === 'number' && item.end_time > 0
+                            ? item.end_time
+                            : next.length * 2 + 1.5,
+                      });
+                    }
+                  }
+                  return next;
+                });
+              }
             } else if (event.event_type === 'workflow.plan' && event.payload) {
               // Handle incoming workflow plan or status update
               const payload = event.payload as unknown as WorkflowPlanPayload;
@@ -332,6 +447,7 @@ export const AppContent: React.FC = () => {
                 };
 
                 setActiveApprovalRequest(validatedRequest);
+                setApprovalDecisionError(null);
                 setIsApprovalDialogOpen(true);
 
                 // Transition plan status to AWAITING_APPROVAL
@@ -515,9 +631,13 @@ export const AppContent: React.FC = () => {
         if (msg.includes('HTTP 410')) {
           setActiveApprovalRequest((prev) => (prev ? { ...prev, status: 'EXPIRED' } : prev));
           setActivePlan((prev) => (prev ? { ...prev, status: 'EXPIRED' } : prev));
-          setErrorMessage('Approval request expired before decision was recorded.');
+          const expMsg = 'Approval request expired before decision was recorded.';
+          setApprovalDecisionError(expMsg);
+          setErrorMessage(expMsg);
         } else if (msg.includes('HTTP 409')) {
-          setErrorMessage('Approval request was already decided.');
+          const dupMsg = 'Approval request was already decided.';
+          setApprovalDecisionError(dupMsg);
+          setErrorMessage(dupMsg);
         }
       });
     }
@@ -572,8 +692,122 @@ export const AppContent: React.FC = () => {
           if (msg.includes('HTTP 410')) {
             setActiveApprovalRequest((prev) => (prev ? { ...prev, status: 'EXPIRED' } : prev));
             setActivePlan((prev) => (prev ? { ...prev, status: 'EXPIRED' } : prev));
+            setApprovalDecisionError('Approval request expired before rejection could be recorded.');
+          } else if (msg.includes('HTTP 409')) {
+            setApprovalDecisionError('Approval request was already decided.');
           }
         });
+    }
+  }, []);
+
+  // Week 4: Direct Pipeline Command Submission (Studio & Mini-HUD)
+  const handleSubmitCommand = useCallback(
+    async (commandText: string) => {
+      const clean = commandText.trim();
+      if (!clean) return;
+      stopSpeaking();
+      setIsSubmittingCommand(true);
+
+      const userSegment: TranscriptSegment = {
+        id: `cmd-seg-${Date.now()}`,
+        text: clean,
+        confidence: 0.99,
+        start_time: segments.length * 2,
+        end_time: segments.length * 2 + Math.max(1, Math.ceil(clean.length / 15)),
+        is_final: true,
+        revision: 1,
+      };
+      setSegments((prev) => [...prev, userSegment]);
+
+      try {
+        const client = new TypedVoicebotClient();
+        let sid = backendSessionIdRef.current;
+        if (!sid) {
+          const sessionRes = await client.createSession();
+          if (sessionRes.success && sessionRes.data?.session_id) {
+            sid = sessionRes.data.session_id;
+            setBackendSessionId(sid);
+            setBackendSessionStatus(sessionRes.data.status || 'created');
+          }
+        }
+
+        if (sid) {
+          const pipeRes = await client.processPipeline({
+            session_id: sid,
+            transcript_override: clean,
+          });
+          const reasoning = pipeRes.data?.reasoning as { direct_response?: string } | undefined;
+          const workflow = pipeRes.data?.workflow as { status?: string; approval_required?: boolean } | undefined;
+          const reply =
+            reasoning?.direct_response ||
+            (workflow?.approval_required
+              ? 'Safety gate triggered: awaiting explicit human approval.'
+              : `Pipeline processed (${workflow?.status || 'completed'}).`);
+          setAssistantReply(reply);
+          speakAssistantReply(reply);
+        } else {
+          const demoReply = `[Demo Mode] Processed "${clean}" locally without backend session.`;
+          setAssistantReply(demoReply);
+          speakAssistantReply(demoReply);
+        }
+      } catch {
+        const fallbackReply = isMockMode
+          ? `[Simulated Demo Mode] Handled "${clean}" locally (backend offline).`
+          : `Unable to reach backend pipeline for "${clean}".`;
+        setAssistantReply(fallbackReply);
+        if (isMockMode) {
+          speakAssistantReply(fallbackReply);
+        }
+      } finally {
+        setIsSubmittingCommand(false);
+      }
+    },
+    [isMockMode, segments.length, speakAssistantReply, stopSpeaking]
+  );
+
+  // Week 4: Live Workflow Trace Actions (Resume, Retry Step, Audit Trail)
+  const handleResumePlan = useCallback(
+    async (planId: string) => {
+      try {
+        const client = new TypedVoicebotClient();
+        const res = await client.resumeWorkflow(planId);
+        if (res.success && res.data) {
+          setActivePlan(res.data);
+        }
+      } catch (err: unknown) {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to resume workflow.');
+      }
+    },
+    [setErrorMessage]
+  );
+
+  const handleRetryStep = useCallback(
+    async (planId: string, stepId: string) => {
+      try {
+        const client = new TypedVoicebotClient();
+        const res = await client.retryWorkflowStep(planId, stepId);
+        if (res.success && res.data) {
+          setActivePlan(res.data);
+        }
+      } catch (err: unknown) {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to retry workflow step.');
+      }
+    },
+    [setErrorMessage]
+  );
+
+  const handleLoadAudit = useCallback(async (planId: string) => {
+    setIsAuditLoading(true);
+    try {
+      const client = new TypedVoicebotClient();
+      const res = await client.getWorkflowAudit(planId);
+      if (res.success && res.data) {
+        setAuditSummary(res.data);
+      }
+    } catch {
+      setAuditSummary(null);
+    } finally {
+      setIsAuditLoading(false);
     }
   }, []);
 
@@ -600,6 +834,10 @@ export const AppContent: React.FC = () => {
     if (isRecording) {
       closeBackendSessionAndStream();
       stopRecording();
+      if (backendSessionIdRef.current) {
+        const client = new TypedVoicebotClient();
+        void client.stopSession(backendSessionIdRef.current).catch(() => {});
+      }
     } else {
       setSelectedSessionId(null);
       void initBackendSessionAndStream();
@@ -607,10 +845,43 @@ export const AppContent: React.FC = () => {
     }
   }, [isRecording, closeBackendSessionAndStream, initBackendSessionAndStream, startRecording, stopRecording]);
 
+  const handlePauseRecording = useCallback(() => {
+    pauseRecording();
+    if (backendSessionIdRef.current) {
+      const client = new TypedVoicebotClient();
+      void client.pauseSession(backendSessionIdRef.current).catch(() => {});
+    }
+  }, [pauseRecording]);
+
+  const handleResumeRecording = useCallback(() => {
+    resumeRecording();
+    if (backendSessionIdRef.current) {
+      const client = new TypedVoicebotClient();
+      void client.resumeSession(backendSessionIdRef.current).catch(() => {});
+    }
+  }, [resumeRecording]);
+
   const handleStopRecording = useCallback(() => {
     closeBackendSessionAndStream();
     stopRecording();
+    if (backendSessionIdRef.current) {
+      const client = new TypedVoicebotClient();
+      void client.stopSession(backendSessionIdRef.current).catch(() => {});
+    }
   }, [closeBackendSessionAndStream, stopRecording]);
+
+  // Mini-HUD orbital microphone toggle (cycles Start -> Pause -> Resume cleanly)
+  const handleMiniHudMicToggle = useCallback(() => {
+    if (recordingState === 'idle') {
+      setSelectedSessionId(null);
+      void initBackendSessionAndStream();
+      startRecording();
+    } else if (recordingState === 'recording') {
+      handlePauseRecording();
+    } else {
+      handleResumeRecording();
+    }
+  }, [recordingState, initBackendSessionAndStream, startRecording, handlePauseRecording, handleResumeRecording]);
 
   // Accessible Keyboard Shortcuts (Alt+P, Alt+R, Alt+C)
   useEffect(() => {
@@ -629,9 +900,9 @@ export const AppContent: React.FC = () => {
       if (e.altKey && (e.key === 'p' || e.key === 'P')) {
         e.preventDefault();
         if (recordingState === 'recording') {
-          pauseRecording();
+          handlePauseRecording();
         } else if (recordingState === 'paused') {
-          resumeRecording();
+          handleResumeRecording();
         }
       } else if (e.altKey && (e.key === 'r' || e.key === 'R')) {
         e.preventDefault();
@@ -640,8 +911,7 @@ export const AppContent: React.FC = () => {
           void initBackendSessionAndStream();
           startRecording();
         } else {
-          closeBackendSessionAndStream();
-          stopRecording();
+          handleStopRecording();
         }
       } else if (e.altKey && (e.key === 'c' || e.key === 'C')) {
         e.preventDefault();
@@ -653,7 +923,14 @@ export const AppContent: React.FC = () => {
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [recordingState, pauseRecording, resumeRecording, startRecording, stopRecording, initBackendSessionAndStream, closeBackendSessionAndStream]);
+  }, [
+    recordingState,
+    handlePauseRecording,
+    handleResumeRecording,
+    startRecording,
+    handleStopRecording,
+    initBackendSessionAndStream,
+  ]);
 
   // Download transcript as file
   const handleDownloadTranscript = useCallback((session?: RecordingSession) => {
@@ -758,6 +1035,63 @@ export const AppContent: React.FC = () => {
   }, [engineStatus, recordingState, errorMessage]);
 
   const isServiceOnline = computedEngineStatus.backendStatus !== 'offline';
+  const latestVisibleSegment =
+    activeTimelineSegments.length > 0
+      ? activeTimelineSegments[activeTimelineSegments.length - 1]
+      : null;
+
+  if (hudMode === 'mini') {
+    return (
+      <div className="mini-hud-stage-shell">
+        <main id="main-content" className="mini-hud-stage-backdrop" tabIndex={-1}>
+          <h1 className="sr-only">AcademiaAI Emerald Vortex Mini-HUD</h1>
+        </main>
+        <MiniHudOverlay
+          isOpen={true}
+          recordingState={recordingState}
+          micAmplitude={micAmplitude}
+          liveText={liveTranscript || latestVisibleSegment?.text || ''}
+          latestConfidence={latestVisibleSegment?.confidence}
+          assistantReply={assistantReply}
+          activePlan={activePlan}
+          pendingApproval={activeApprovalRequest}
+          isScreenContextEnabled={isScreenContextEnabled}
+          voiceReplyEnabled={voiceReplyEnabled}
+          isSpeaking={isSpeaking}
+          isMockMode={isMockMode}
+          errorMessage={errorMessage}
+          isSubmittingCommand={isSubmittingCommand}
+          onToggleMic={handleMiniHudMicToggle}
+          onToggleVoiceReply={() => setVoiceReplyEnabled((prev) => !prev)}
+          onStopSpeaking={stopSpeaking}
+          onToggleScreenContext={() => setIsScreenContextEnabled((prev) => !prev)}
+          onSubmitCommand={(text) => {
+            void handleSubmitCommand(text);
+          }}
+          onApprove={(requestId) => handleApproveAction(requestId)}
+          onReject={(requestId) => handleRejectAction(requestId)}
+          onOpenApprovalDetails={() => {
+            setHudMode('studio');
+            setIsApprovalDialogOpen(true);
+          }}
+          onExpandToStudio={() => setHudMode('studio')}
+          onCloseHud={() => setHudMode('studio')}
+        />
+
+        <ApprovalDialog
+          isOpen={isApprovalDialogOpen}
+          request={activeApprovalRequest}
+          associatedPlan={activePlan}
+          isDemo={isDemoPlan}
+          liveApprovalEnabled={Boolean(backendSessionId && !isDemoPlan)}
+          decisionError={approvalDecisionError}
+          onApprove={handleApproveAction}
+          onReject={handleRejectAction}
+          onClose={() => setIsApprovalDialogOpen(false)}
+        />
+      </div>
+    );
+  }
 
   return (
     <AppShell
@@ -766,6 +1100,16 @@ export const AppContent: React.FC = () => {
       serviceOnline={isServiceOnline}
       engineStatus={computedEngineStatus}
       streamStatus={streamStatus}
+      isMockMode={isMockMode}
+      micPermission={micPermission}
+      isScreenContextEnabled={isScreenContextEnabled}
+      onToggleScreenContext={setIsScreenContextEnabled}
+      voiceReplyEnabled={voiceReplyEnabled}
+      onToggleVoiceReply={() => {
+        if (isSpeaking) stopSpeaking();
+        setVoiceReplyEnabled((prev) => !prev);
+      }}
+      onOpenMiniHud={() => setHudMode('mini')}
     >
       {/* Visible Mock Mode Banner */}
       {isMockMode && (
@@ -804,13 +1148,28 @@ export const AppContent: React.FC = () => {
             isPaused={isPaused}
             isOffline={!isServiceOnline}
             onToggleRecording={handleToggleRecording}
-            onPause={pauseRecording}
-            onResume={resumeRecording}
+            onPause={handlePauseRecording}
+            onResume={handleResumeRecording}
             onStop={handleStopRecording}
             errorMessage={errorMessage}
             onDismissError={() => setErrorMessage('')}
             micPermission={micPermission}
             streamStatus={streamStatus}
+            micAmplitude={micAmplitude}
+            workflowStatus={activePlan?.status || null}
+            hasPendingApproval={Boolean(
+              activeApprovalRequest && activeApprovalRequest.status === 'PENDING'
+            )}
+            isScreenContextEnabled={isScreenContextEnabled}
+            onSubmitCommand={(text) => {
+              void handleSubmitCommand(text);
+            }}
+            isSubmittingCommand={isSubmittingCommand}
+            assistantReply={assistantReply}
+            voiceReplyEnabled={voiceReplyEnabled}
+            isSpeaking={isSpeaking}
+            onToggleVoiceReply={() => setVoiceReplyEnabled((prev) => !prev)}
+            onStopSpeaking={stopSpeaking}
           />
         </div>
 
@@ -888,10 +1247,23 @@ export const AppContent: React.FC = () => {
           plan={activePlan}
           isMockMode={isMockMode}
           isDemoPlan={isDemoPlan}
+          liveBackendEnabled={Boolean(backendSessionId && !isDemoPlan)}
+          auditSummary={auditSummary}
+          isAuditLoading={isAuditLoading}
           onTriggerDemoPlan={handleTriggerDemoPlan}
           onClearPlan={() => {
             setActivePlan(null);
             setIsDemoPlan(false);
+            setAuditSummary(null);
+          }}
+          onResumePlan={(planId) => {
+            void handleResumePlan(planId);
+          }}
+          onRetryStep={(planId, stepId) => {
+            void handleRetryStep(planId, stepId);
+          }}
+          onLoadAudit={(planId) => {
+            void handleLoadAudit(planId);
           }}
         />
       </div>
@@ -924,6 +1296,7 @@ export const AppContent: React.FC = () => {
         associatedPlan={activePlan}
         isDemo={isDemoPlan}
         liveApprovalEnabled={Boolean(backendSessionId && !isDemoPlan)}
+        decisionError={approvalDecisionError}
         onApprove={handleApproveAction}
         onReject={handleRejectAction}
         onClose={() => setIsApprovalDialogOpen(false)}
