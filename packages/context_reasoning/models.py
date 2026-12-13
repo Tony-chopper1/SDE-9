@@ -523,6 +523,14 @@ class LLMResponse(BaseModel):
     raw_json: Optional[Dict[str, Any]] = Field(default=None, description="Parsed JSON dictionary if output is JSON.")
     structured_data: Optional[Any] = Field(default=None, description="Validated Pydantic model instance if structured output requested.")
     model_name: str = Field(default="mock-llm-v1", description="Identifier of the model that generated the response.")
+    provider_used: Optional[str] = Field(
+        default=None,
+        description="Routing provider used ('local_ollama', 'cloud_api', 'offline_fallback_local', or 'mock').",
+    )
+    route_reason: Optional[str] = Field(
+        default=None,
+        description="Reason explaining how the provider and model route were selected.",
+    )
     latency_ms: float = Field(default=0.0, ge=0.0, description="Inference latency in milliseconds.")
     retries_used: int = Field(default=0, ge=0, description="Number of retry attempts required.")
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Arbitrary metadata from LLM invocation.")
@@ -595,11 +603,19 @@ class DesktopAnalysisResult(BaseModel):
     )
     provider: str = Field(
         default="mock",
-        description="Vision reasoning provider used ('openai_compatible', 'ollama', 'mock', or 'mock_fallback').",
+        description="Vision reasoning provider used ('openai_compatible', 'gemini', 'ollama', 'ollama_fallback', 'mock', or 'mock_fallback').",
     )
     model_name: str = Field(
         default="mock-vision-v1",
         description="Underlying vision/LLM model identifier.",
+    )
+    provider_used: Optional[str] = Field(
+        default=None,
+        description="Canonical hybrid routing provider ('local_ollama', 'cloud_api', 'offline_fallback_local', or 'mock').",
+    )
+    route_reason: Optional[str] = Field(
+        default=None,
+        description="Reason explaining how the vision provider route was selected.",
     )
     prompt_injection_detected: bool = Field(
         default=False,

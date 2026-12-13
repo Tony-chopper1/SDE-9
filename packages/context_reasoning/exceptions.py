@@ -6,6 +6,8 @@ vision/OCR processing, and LLM client failures.
 """
 from __future__ import annotations
 
+from typing import Optional
+
 
 class ContextReasoningError(Exception):
     """Base exception for all Context & Reasoning errors."""
@@ -37,6 +39,22 @@ class LLMTimeoutError(LLMError, TimeoutError):
 
 class LLMRetryExhaustedError(LLMError):
     """Raised when LLM invocation exhausts all retry attempts."""
+
+
+class LLMRateLimitError(LLMError):
+    """Raised when an upstream LLM provider rejects a request with HTTP 429 rate limit."""
+
+    def __init__(self, message: str = "LLM provider rate-limited (HTTP 429).", status_code: int = 429) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class LLMUnavailableError(LLMError):
+    """Raised when an LLM provider is offline, unreachable, or lacks required credentials."""
+
+    def __init__(self, message: str = "LLM provider unavailable.", status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class MalformedOutputError(LLMError, ValueError):

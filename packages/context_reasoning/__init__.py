@@ -30,8 +30,10 @@ from packages.context_reasoning.exceptions import (
     FrameSizeLimitError,
     VisionProcessingError,
     LLMError,
+    LLMRateLimitError,
     LLMTimeoutError,
     LLMRetryExhaustedError,
+    LLMUnavailableError,
     MalformedOutputError,
 )
 from packages.context_reasoning.context_manager import ContextManager
@@ -46,6 +48,8 @@ from packages.context_reasoning.capture_adapter import CaptureAdapter, compute_f
 from packages.context_reasoning.vision_adapter import (
     BaseDesktopVisionProvider,
     BaseVisionAdapter,
+    GeminiVisionProvider,
+    HybridDesktopVisionProvider,
     MockDesktopVisionProvider,
     MockVisionAdapter,
     OllamaVisionProvider,
@@ -55,7 +59,16 @@ from packages.context_reasoning.vision_adapter import (
     create_desktop_vision_provider,
 )
 from packages.context_reasoning.context_builder import ContextBuilder, approximate_tokens
-from packages.context_reasoning.llm_adapter import BaseLLMClient, MockLLMClient, LLMAdapter
+from packages.context_reasoning.llm_adapter import (
+    BaseLLMClient,
+    CloudLLMClient,
+    HybridLLMRouter,
+    LLMAdapter,
+    MockLLMClient,
+    OllamaLLMClient,
+    RouteOutcome,
+    classify_query_complexity,
+)
 from packages.context_reasoning.grounded_reasoner import GroundedReasoner
 from packages.context_reasoning.latency_instrumentation import (
     STAGE_CAPTURE,
@@ -108,8 +121,10 @@ __all__ = [
     "FrameSizeLimitError",
     "VisionProcessingError",
     "LLMError",
+    "LLMRateLimitError",
     "LLMTimeoutError",
     "LLMRetryExhaustedError",
+    "LLMUnavailableError",
     "MalformedOutputError",
     # Core Components
     "ContextManager",
@@ -125,13 +140,20 @@ __all__ = [
     "BaseDesktopVisionProvider",
     "MockDesktopVisionProvider",
     "OpenAICompatibleVisionProvider",
+    "GeminiVisionProvider",
     "OllamaVisionProvider",
+    "HybridDesktopVisionProvider",
     "create_desktop_vision_provider",
     "build_sanitized_vision_prompt",
     "ContextBuilder",
     "approximate_tokens",
     "BaseLLMClient",
     "MockLLMClient",
+    "OllamaLLMClient",
+    "CloudLLMClient",
+    "HybridLLMRouter",
+    "RouteOutcome",
+    "classify_query_complexity",
     "LLMAdapter",
     "MockWorkflowEngine",
     "hand_off_to_workflow",

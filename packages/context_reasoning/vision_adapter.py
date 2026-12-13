@@ -20,6 +20,7 @@ import httpx
 
 from packages.context_reasoning.exceptions import VisionProcessingError
 from packages.context_reasoning.grounded_reasoner import GroundedReasoner
+from packages.context_reasoning.llm_adapter import classify_query_complexity
 from packages.context_reasoning.models import (
     DesktopAnalysisResult,
     Observation,
@@ -239,11 +240,15 @@ Return ONLY valid JSON matching these keys:
 class VisionProviderConfig:
     """Environment-driven configuration for desktop vision reasoning."""
 
-    provider: str = "auto"  # 'auto' | 'openai' | 'ollama' | 'mock'
+    provider: str = "auto"  # 'auto' | 'hybrid' | 'openai' | 'gemini' | 'ollama' | 'mock'
     mock_mode: bool = True
+    is_online: bool = True
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
     openai_vision_model: str = "gpt-4o-mini"
+    gemini_api_key: str = ""
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    gemini_vision_model: str = "gemini-2.5-flash"
     ollama_base_url: str = "http://localhost:11434"
     ollama_vision_model: str = ""
     timeout_seconds: float = 20.0
@@ -253,13 +258,27 @@ class VisionProviderConfig:
     def from_env(cls) -> "VisionProviderConfig":
         raw_mock = os.getenv("MOCK_MODE", "true").strip().lower()
         mock_mode = raw_mock in {"true", "1", "yes"}
+        raw_offline = os.getenv("OFFLINE_MODE", "false").strip().lower()
+        is_online = raw_offline not in {"true", "1", "yes"}
         raw_provider = os.getenv("VISION_PROVIDER", "auto").strip().lower()
         api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
         openai_base = (os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").strip().rstrip("/")
+        cloud_model_env = (os.getenv("CLOUD_MODEL") or "").strip()
         openai_model = (
             os.getenv("VISION_MODEL")
             or os.getenv("OPENAI_VISION_MODEL")
+            or (cloud_model_env if cloud_model_env and not cloud_model_env.lower().startswith("gemini") else "")
             or "gpt-4o-mini"
+        ).strip()
+        gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+        gemini_base = (
+            os.getenv("GEMINI_BASE_URL")
+            or "https://generativelanguage.googleapis.com/v1beta"
+        ).strip().rstrip("/")
+        gemini_model = (
+            os.getenv("GEMINI_VISION_MODEL")
+            or (cloud_model_env if cloud_model_env.lower().startswith("gemini") else "")
+            or "gemini-2.5-flash"
         ).strip()
         ollama_base = (
             os.getenv("OLLAMA_BASE_URL")
@@ -275,9 +294,13 @@ class VisionProviderConfig:
         return cls(
             provider=raw_provider,
             mock_mode=mock_mode,
+            is_online=is_online,
             openai_api_key=api_key,
             openai_base_url=openai_base,
             openai_vision_model=openai_model,
+            gemini_api_key=gemini_key,
+            gemini_base_url=gemini_base,
+            gemini_vision_model=gemini_model,
             ollama_base_url=ollama_base,
             ollama_vision_model=ollama_model,
             timeout_seconds=timeout_s,
@@ -425,6 +448,8 @@ class MockDesktopVisionProvider(BaseDesktopVisionProvider):
                 uncertainty_reason="Neither an authorized screenshot nor visible text snippet was supplied.",
                 provider="mock",
                 model_name="mock-desktop-vision-v1",
+                provider_used="mock",
+                route_reason="mock_vision_insufficient_evidence",
                 prompt_injection_detected=injection_detected,
             )
 
@@ -485,6 +510,8 @@ class MockDesktopVisionProvider(BaseDesktopVisionProvider):
                     uncertainty_reason="Running in offline Mock Vision mode without live vision model credentials.",
                     provider="mock",
                     model_name="mock-desktop-vision-v1",
+                    provider_used="mock",
+                    route_reason="mock_vision_screenshot_unconfigured",
                     prompt_injection_detected=injection_detected,
                 )
             detected_issue = f"Diagnostic context in {win.window_title}"
@@ -511,6 +538,8 @@ class MockDesktopVisionProvider(BaseDesktopVisionProvider):
                     uncertainty_reason="Live vision model not configured.",
                     provider="mock",
                     model_name="mock-desktop-vision-v1",
+                    provider_used="mock",
+                    route_reason="mock_vision_screenshot_unconfigured",
                     prompt_injection_detected=injection_detected,
                 )
             explanation = (
@@ -531,6 +560,8 @@ class MockDesktopVisionProvider(BaseDesktopVisionProvider):
             uncertainty_reason=None,
             provider="mock",
             model_name="mock-desktop-vision-v1",
+            provider_used="mock",
+            route_reason="mock_vision_mode",
             prompt_injection_detected=injection_detected,
         )
 
@@ -601,36 +632,36 @@ class OpenAICompatibleVisionProvider(BaseDesktopVisionProvider):
                 payload = resp.json()
             raw_content = payload["choices"][0]["message"]["content"]
             parsed = _extract_json_from_model_text(raw_content)
-            return DesktopAnalysisResult(
-                application_identified=str(
-                    parsed.get("application_identified")
-                    or (active_window.app_name if active_window else "Unknown Application")
-                ),
-                screen_understanding=redact_sensitive_text(str(parsed.get("screen_understanding") or "")),
-                detected_issue=(
-                    redact_sensitive_text(str(parsed["detected_issue"]))
-                    if parsed.get("detected_issue")
-                    else None
-                ),
-                explanation=redact_sensitive_text(str(parsed.get("explanation") or "")),
-                suggested_solution=(
-                    redact_sensitive_text(str(parsed["suggested_solution"]))
-                    if parsed.get("suggested_solution")
-                    else None
-                ),
-                proposed_actions=[str(a) for a in (parsed.get("proposed_actions") or [])][:5],
-                confidence=float(parsed.get("confidence", 0.85)),
-                insufficient_evidence=bool(parsed.get("insufficient_evidence", False)),
-                uncertainty_reason=(
-                    str(parsed["uncertainty_reason"]) if parsed.get("uncertainty_reason") else None
-                ),
+            return _parsed_to_desktop_result(
+                parsed=parsed,
+                active_window=active_window,
                 provider="openai_compatible",
                 model_name=self.config.openai_vision_model,
-                prompt_injection_detected=injection_detected,
+                provider_used="cloud_api",
+                route_reason="openai_vision_cloud",
+                injection_detected=injection_detected,
+                default_confidence=0.85,
             )
         except Exception as exc:
             _vision_logger.warning("OpenAI-compatible vision call failed: %s", type(exc).__name__)
             if self.config.fallback_on_error:
+                if self.config.ollama_vision_model:
+                    local_fb = OllamaVisionProvider(self.config).analyze(
+                        user_question=user_question,
+                        active_window=active_window,
+                        screenshot_bytes=screenshot_bytes,
+                        screenshot_mime=screenshot_mime,
+                        visible_text=visible_text,
+                        conversation_history=conversation_history,
+                    )
+                    if local_fb.provider == "ollama":
+                        return local_fb.model_copy(
+                            update={
+                                "provider_used": "offline_fallback_local",
+                                "route_reason": f"cloud_vision_fallback_local:{type(exc).__name__}",
+                            }
+                        )
+                    return local_fb
                 fb = self._fallback.analyze(
                     user_question=user_question,
                     active_window=active_window,
@@ -642,10 +673,166 @@ class OpenAICompatibleVisionProvider(BaseDesktopVisionProvider):
                 return fb.model_copy(
                     update={
                         "provider": "mock_fallback",
+                        "provider_used": "mock",
+                        "route_reason": f"cloud_vision_unavailable_fallback_mock:{type(exc).__name__}",
                         "uncertainty_reason": fb.uncertainty_reason or f"Live vision provider unavailable ({type(exc).__name__}).",
                     }
                 )
             raise VisionProcessingError(f"OpenAI vision request failed: {type(exc).__name__}") from exc
+
+
+def _parsed_to_desktop_result(
+    *,
+    parsed: Dict[str, Any],
+    active_window: Optional[WindowContext],
+    provider: str,
+    model_name: str,
+    provider_used: str,
+    route_reason: str,
+    injection_detected: bool,
+    default_confidence: float = 0.85,
+) -> DesktopAnalysisResult:
+    """Normalize parsed JSON vision output into a redacted DesktopAnalysisResult."""
+    return DesktopAnalysisResult(
+        application_identified=str(
+            parsed.get("application_identified")
+            or (active_window.app_name if active_window else "Unknown Application")
+        ),
+        screen_understanding=redact_sensitive_text(str(parsed.get("screen_understanding") or "")),
+        detected_issue=(
+            redact_sensitive_text(str(parsed["detected_issue"]))
+            if parsed.get("detected_issue")
+            else None
+        ),
+        explanation=redact_sensitive_text(str(parsed.get("explanation") or "")),
+        suggested_solution=(
+            redact_sensitive_text(str(parsed["suggested_solution"]))
+            if parsed.get("suggested_solution")
+            else None
+        ),
+        proposed_actions=[str(a) for a in (parsed.get("proposed_actions") or [])][:5],
+        confidence=float(parsed.get("confidence", default_confidence)),
+        insufficient_evidence=bool(parsed.get("insufficient_evidence", False)),
+        uncertainty_reason=(
+            str(parsed["uncertainty_reason"]) if parsed.get("uncertainty_reason") else None
+        ),
+        provider=provider,
+        model_name=model_name,
+        provider_used=provider_used,
+        route_reason=route_reason,
+        prompt_injection_detected=injection_detected,
+    )
+
+
+class GeminiVisionProvider(BaseDesktopVisionProvider):
+    """Google Gemini multimodal vision provider via generateContent REST API."""
+
+    provider_name = "gemini"
+
+    def __init__(self, config: VisionProviderConfig) -> None:
+        self.config = config
+        self._fallback = MockDesktopVisionProvider()
+
+    def analyze(
+        self,
+        *,
+        user_question: str,
+        active_window: Optional[WindowContext] = None,
+        screenshot_bytes: Optional[bytes] = None,
+        screenshot_mime: str = "image/jpeg",
+        visible_text: Optional[str] = None,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+    ) -> DesktopAnalysisResult:
+        if not self.config.gemini_api_key:
+            raise VisionProcessingError("GEMINI_API_KEY is not configured.")
+
+        prompt_text, injection_detected = build_sanitized_vision_prompt(
+            user_question=user_question,
+            active_window=active_window,
+            visible_text=visible_text,
+            conversation_history=conversation_history,
+        )
+
+        parts: List[Dict[str, Any]] = [{"text": prompt_text}]
+        if screenshot_bytes:
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": screenshot_mime,
+                        "data": base64.b64encode(screenshot_bytes).decode("ascii"),
+                    }
+                }
+            )
+
+        body = {
+            "systemInstruction": {"parts": [{"text": _VISION_SYSTEM_PROMPT}]},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            },
+        }
+        url = f"{self.config.gemini_base_url}/models/{self.config.gemini_vision_model}:generateContent"
+        headers = {
+            "x-goog-api-key": self.config.gemini_api_key,
+            "Content-Type": "application/json",
+        }
+
+        try:
+            with httpx.Client(timeout=self.config.timeout_seconds) as client:
+                resp = client.post(url, headers=headers, json=body)
+                resp.raise_for_status()
+                payload = resp.json()
+            raw_parts = payload["candidates"][0]["content"]["parts"]
+            raw_content = "".join(str(p.get("text", "")) for p in raw_parts)
+            parsed = _extract_json_from_model_text(raw_content)
+            return _parsed_to_desktop_result(
+                parsed=parsed,
+                active_window=active_window,
+                provider="gemini",
+                model_name=self.config.gemini_vision_model,
+                provider_used="cloud_api",
+                route_reason="gemini_vision_cloud",
+                injection_detected=injection_detected,
+                default_confidence=0.85,
+            )
+        except Exception as exc:
+            _vision_logger.warning("Gemini vision call failed: %s", type(exc).__name__)
+            if self.config.fallback_on_error:
+                if self.config.ollama_vision_model:
+                    local_fb = OllamaVisionProvider(self.config).analyze(
+                        user_question=user_question,
+                        active_window=active_window,
+                        screenshot_bytes=screenshot_bytes,
+                        screenshot_mime=screenshot_mime,
+                        visible_text=visible_text,
+                        conversation_history=conversation_history,
+                    )
+                    if local_fb.provider == "ollama":
+                        return local_fb.model_copy(
+                            update={
+                                "provider_used": "offline_fallback_local",
+                                "route_reason": f"cloud_vision_fallback_local:{type(exc).__name__}",
+                            }
+                        )
+                    return local_fb
+                fb = self._fallback.analyze(
+                    user_question=user_question,
+                    active_window=active_window,
+                    screenshot_bytes=screenshot_bytes,
+                    screenshot_mime=screenshot_mime,
+                    visible_text=visible_text,
+                    conversation_history=conversation_history,
+                )
+                return fb.model_copy(
+                    update={
+                        "provider": "mock_fallback",
+                        "provider_used": "mock",
+                        "route_reason": f"gemini_vision_unavailable_fallback_mock:{type(exc).__name__}",
+                        "uncertainty_reason": fb.uncertainty_reason or f"Gemini vision provider unavailable ({type(exc).__name__}).",
+                    }
+                )
+            raise VisionProcessingError(f"Gemini vision request failed: {type(exc).__name__}") from exc
 
 
 class OllamaVisionProvider(BaseDesktopVisionProvider):
@@ -698,32 +885,15 @@ class OllamaVisionProvider(BaseDesktopVisionProvider):
                 payload = resp.json()
             raw_content = payload.get("message", {}).get("content", "")
             parsed = _extract_json_from_model_text(raw_content)
-            return DesktopAnalysisResult(
-                application_identified=str(
-                    parsed.get("application_identified")
-                    or (active_window.app_name if active_window else "Unknown Application")
-                ),
-                screen_understanding=redact_sensitive_text(str(parsed.get("screen_understanding") or "")),
-                detected_issue=(
-                    redact_sensitive_text(str(parsed["detected_issue"]))
-                    if parsed.get("detected_issue")
-                    else None
-                ),
-                explanation=redact_sensitive_text(str(parsed.get("explanation") or "")),
-                suggested_solution=(
-                    redact_sensitive_text(str(parsed["suggested_solution"]))
-                    if parsed.get("suggested_solution")
-                    else None
-                ),
-                proposed_actions=[str(a) for a in (parsed.get("proposed_actions") or [])][:5],
-                confidence=float(parsed.get("confidence", 0.82)),
-                insufficient_evidence=bool(parsed.get("insufficient_evidence", False)),
-                uncertainty_reason=(
-                    str(parsed["uncertainty_reason"]) if parsed.get("uncertainty_reason") else None
-                ),
+            return _parsed_to_desktop_result(
+                parsed=parsed,
+                active_window=active_window,
                 provider="ollama",
                 model_name=model_name,
-                prompt_injection_detected=injection_detected,
+                provider_used="local_ollama",
+                route_reason="local_ollama_vision",
+                injection_detected=injection_detected,
+                default_confidence=0.82,
             )
         except Exception as exc:
             _vision_logger.warning("Ollama vision call failed: %s", type(exc).__name__)
@@ -739,10 +909,197 @@ class OllamaVisionProvider(BaseDesktopVisionProvider):
                 return fb.model_copy(
                     update={
                         "provider": "mock_fallback",
+                        "provider_used": "mock",
+                        "route_reason": f"ollama_vision_unavailable_fallback_mock:{type(exc).__name__}",
                         "uncertainty_reason": fb.uncertainty_reason or f"Ollama vision unavailable ({type(exc).__name__}).",
                     }
                 )
             raise VisionProcessingError(f"Ollama vision request failed: {type(exc).__name__}") from exc
+
+
+class HybridDesktopVisionProvider(BaseDesktopVisionProvider):
+    """
+    Hybrid local + cloud desktop vision router.
+
+    - ``mock_mode=True`` -> ``MockDesktopVisionProvider`` (``provider_used="mock"``).
+    - ``normal`` queries -> Local Ollama first (``provider_used="local_ollama"``),
+      falling back to mock if unavailable.
+    - ``complex`` queries -> Cloud Vision (OpenAI-compatible or Gemini,
+      ``provider_used="cloud_api"``) when online & key present; otherwise
+      falls back to Local Ollama (``provider_used="offline_fallback_local"``) and
+      finally to Mock (``provider_used="mock"``).
+    """
+
+    provider_name = "hybrid"
+
+    def __init__(self, config: Optional[VisionProviderConfig] = None) -> None:
+        self.config = config or VisionProviderConfig.from_env()
+        self._mock = MockDesktopVisionProvider()
+        self._ollama = OllamaVisionProvider(self.config)
+
+    def _get_cloud_provider(self) -> Optional[BaseDesktopVisionProvider]:
+        if self.config.openai_api_key:
+            cloud_cfg = VisionProviderConfig(
+                **{**self.config.__dict__, "fallback_on_error": False}
+            )
+            return OpenAICompatibleVisionProvider(cloud_cfg)
+        if self.config.gemini_api_key:
+            cloud_cfg = VisionProviderConfig(
+                **{**self.config.__dict__, "fallback_on_error": False}
+            )
+            return GeminiVisionProvider(cloud_cfg)
+        return None
+
+    def _run_local_or_mock(
+        self,
+        *,
+        user_question: str,
+        active_window: Optional[WindowContext],
+        screenshot_bytes: Optional[bytes],
+        screenshot_mime: str,
+        visible_text: Optional[str],
+        conversation_history: Optional[List[Dict[str, str]]],
+        local_provider_used: str,
+        local_reason: str,
+        mock_reason: str,
+    ) -> DesktopAnalysisResult:
+        local_cfg = VisionProviderConfig(
+            **{
+                **self.config.__dict__,
+                "ollama_vision_model": self.config.ollama_vision_model or "llama3.2-vision",
+                "fallback_on_error": False,
+            }
+        )
+        try:
+            res = OllamaVisionProvider(local_cfg).analyze(
+                user_question=user_question,
+                active_window=active_window,
+                screenshot_bytes=screenshot_bytes,
+                screenshot_mime=screenshot_mime,
+                visible_text=visible_text,
+                conversation_history=conversation_history,
+            )
+            return res.model_copy(
+                update={
+                    "provider_used": local_provider_used,
+                    "route_reason": local_reason,
+                }
+            )
+        except Exception as exc:
+            fb = self._mock.analyze(
+                user_question=user_question,
+                active_window=active_window,
+                screenshot_bytes=screenshot_bytes,
+                screenshot_mime=screenshot_mime,
+                visible_text=visible_text,
+                conversation_history=conversation_history,
+            )
+            return fb.model_copy(
+                update={
+                    "provider": "mock_fallback",
+                    "provider_used": "mock",
+                    "route_reason": f"{mock_reason}:{type(exc).__name__}",
+                    "uncertainty_reason": fb.uncertainty_reason or f"Ollama vision unavailable ({type(exc).__name__}).",
+                }
+            )
+
+    def analyze(
+        self,
+        *,
+        user_question: str,
+        active_window: Optional[WindowContext] = None,
+        screenshot_bytes: Optional[bytes] = None,
+        screenshot_mime: str = "image/jpeg",
+        visible_text: Optional[str] = None,
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+    ) -> DesktopAnalysisResult:
+        if self.config.mock_mode:
+            res = self._mock.analyze(
+                user_question=user_question,
+                active_window=active_window,
+                screenshot_bytes=screenshot_bytes,
+                screenshot_mime=screenshot_mime,
+                visible_text=visible_text,
+                conversation_history=conversation_history,
+            )
+            return res.model_copy(
+                update={"provider_used": "mock", "route_reason": "mock_mode_enabled"}
+            )
+
+        screen_snippet = visible_text or (active_window.visible_snippet if active_window else None)
+        complexity, comp_reason = classify_query_complexity(
+            query=user_question,
+            screen_context=screen_snippet,
+            has_screen_context=bool(screenshot_bytes),
+        )
+
+        if complexity == "normal":
+            return self._run_local_or_mock(
+                user_question=user_question,
+                active_window=active_window,
+                screenshot_bytes=screenshot_bytes,
+                screenshot_mime=screenshot_mime,
+                visible_text=visible_text,
+                conversation_history=conversation_history,
+                local_provider_used="local_ollama",
+                local_reason=f"normal_local_first:{comp_reason}",
+                mock_reason="normal_local_unavailable_fallback_mock",
+            )
+
+        cloud_provider = self._get_cloud_provider()
+        if not self.config.is_online:
+            return self._run_local_or_mock(
+                user_question=user_question,
+                active_window=active_window,
+                screenshot_bytes=screenshot_bytes,
+                screenshot_mime=screenshot_mime,
+                visible_text=visible_text,
+                conversation_history=conversation_history,
+                local_provider_used="offline_fallback_local",
+                local_reason="complex_offline_fallback_local",
+                mock_reason="complex_offline_and_local_unavailable_fallback_mock",
+            )
+
+        if cloud_provider is None:
+            return self._run_local_or_mock(
+                user_question=user_question,
+                active_window=active_window,
+                screenshot_bytes=screenshot_bytes,
+                screenshot_mime=screenshot_mime,
+                visible_text=visible_text,
+                conversation_history=conversation_history,
+                local_provider_used="offline_fallback_local",
+                local_reason="complex_no_api_key_fallback_local",
+                mock_reason="complex_no_api_key_and_local_unavailable_fallback_mock",
+            )
+
+        try:
+            res = cloud_provider.analyze(
+                user_question=user_question,
+                active_window=active_window,
+                screenshot_bytes=screenshot_bytes,
+                screenshot_mime=screenshot_mime,
+                visible_text=visible_text,
+                conversation_history=conversation_history,
+            )
+            return res.model_copy(
+                update={
+                    "provider_used": "cloud_api",
+                    "route_reason": f"complex_cloud_first:{comp_reason}",
+                }
+            )
+        except Exception as exc:
+            return self._run_local_or_mock(
+                user_question=user_question,
+                active_window=active_window,
+                screenshot_bytes=screenshot_bytes,
+                screenshot_mime=screenshot_mime,
+                visible_text=visible_text,
+                conversation_history=conversation_history,
+                local_provider_used="offline_fallback_local",
+                local_reason=f"complex_cloud_error_fallback_local:{type(exc).__name__}",
+                mock_reason=f"complex_cloud_and_local_unavailable_fallback_mock:{type(exc).__name__}",
+            )
 
 
 def create_desktop_vision_provider(
@@ -752,8 +1109,12 @@ def create_desktop_vision_provider(
     cfg = config or VisionProviderConfig.from_env()
     if cfg.provider == "mock":
         return MockDesktopVisionProvider()
+    if cfg.provider == "hybrid":
+        return MockDesktopVisionProvider() if cfg.mock_mode else HybridDesktopVisionProvider(cfg)
     if cfg.provider == "openai":
         return OpenAICompatibleVisionProvider(cfg) if cfg.openai_api_key else MockDesktopVisionProvider()
+    if cfg.provider == "gemini":
+        return GeminiVisionProvider(cfg) if cfg.gemini_api_key else MockDesktopVisionProvider()
     if cfg.provider == "ollama":
         return OllamaVisionProvider(cfg)
 
@@ -761,6 +1122,8 @@ def create_desktop_vision_provider(
     if not cfg.mock_mode:
         if cfg.openai_api_key:
             return OpenAICompatibleVisionProvider(cfg)
+        if cfg.gemini_api_key:
+            return GeminiVisionProvider(cfg)
         if cfg.ollama_vision_model:
             return OllamaVisionProvider(cfg)
 
