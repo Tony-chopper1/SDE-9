@@ -8,6 +8,7 @@ checkpoint store, approval manager, and harmless tool executor.
 
 from __future__ import annotations
 
+import math
 import uuid
 from typing import Any, Callable, Collection, Dict, List, Optional
 
@@ -24,9 +25,12 @@ from packages.agentic_workflow.models import (
     SafetyLevel,
     WorkflowPlan,
     WorkflowStep,
+    highest_safety_level,
 )
-from packages.agentic_workflow.registry import ToolRegistry
+from packages.agentic_workflow.policy import POLICY_MATRIX, requires_human_approval
+from packages.agentic_workflow.registry import ToolParameterError, ToolRegistry
 from packages.agentic_workflow.state_machine import AgentStateMachine
+from packages.agentic_workflow.validator import PlanValidator, PolicyViolationError
 
 
 class ReasoningBridgeResult(BaseModel):
@@ -112,14 +116,38 @@ class ReasoningWorkflowBridge:
         Returns:
             A :class:`ReasoningBridgeResult` summarizing workflow & approval state.
         """
-        intent = getattr(reasoning_result, "intent", "UNKNOWN")
+        intent = str(getattr(reasoning_result, "intent", "UNKNOWN") or "UNKNOWN")
         requires_tool = bool(getattr(reasoning_result, "requires_tool", False))
-        tool_name = getattr(reasoning_result, "planned_tool_name", None)
-        tool_params = getattr(reasoning_result, "tool_parameters", None) or {}
+        raw_tool_name = getattr(reasoning_result, "planned_tool_name", None)
+        raw_tool_params = getattr(reasoning_result, "tool_parameters", None)
         direct_response = getattr(reasoning_result, "direct_response", None)
-        confidence = float(getattr(reasoning_result, "confidence", 1.0))
+        raw_confidence = getattr(reasoning_result, "confidence", 1.0)
 
-        if not requires_tool or not tool_name:
+        try:
+            confidence = float(1.0 if raw_confidence is None else raw_confidence)
+        except (TypeError, ValueError):
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent=intent,
+                requires_tool=requires_tool,
+                direct_response=direct_response,
+                tool_name=raw_tool_name if isinstance(raw_tool_name, str) else None,
+                status="invalid_parameters",
+                error="Malformed reasoning confidence value.",
+            )
+
+        if math.isnan(confidence) or math.isinf(confidence):
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent=intent,
+                requires_tool=requires_tool,
+                direct_response=direct_response,
+                tool_name=raw_tool_name if isinstance(raw_tool_name, str) else None,
+                status="invalid_parameters",
+                error="Invalid non-finite reasoning confidence value.",
+            )
+
+        if not requires_tool or not raw_tool_name:
             return ReasoningBridgeResult(
                 session_id=session_id,
                 intent=intent,
@@ -127,6 +155,17 @@ class ReasoningWorkflowBridge:
                 direct_response=direct_response,
                 status="not_required",
             )
+
+        if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent=intent,
+                requires_tool=True,
+                direct_response=direct_response,
+                status="invalid_parameters",
+                error="Malformed planned_tool_name; expected a non-empty string.",
+            )
+        tool_name = raw_tool_name.strip()
 
         if confidence < self.min_confidence:
             return ReasoningBridgeResult(
@@ -155,14 +194,19 @@ class ReasoningWorkflowBridge:
             )
 
         spec = self.registry.get_spec(tool_name)
-        safety_level = spec.safety_level
-        requires_human_approval = safety_level in (SafetyLevel.C, SafetyLevel.D)
+        policy_entry = POLICY_MATRIX.get(tool_name)
+        safety_level = (
+            highest_safety_level([spec.safety_level, policy_entry.safety_level])
+            if policy_entry is not None
+            else spec.safety_level
+        )
+        requires_human = requires_human_approval(safety_level)
 
         scopes = set(granted_scopes) if granted_scopes is not None else {PermissionScope.READ_ONLY}
         has_scope = self.registry.check_permission(tool_name, scopes)
 
         # Low-risk actions without caller permission OR strict mode blocks upfront
-        if not has_scope and (strict_scope_gate or not requires_human_approval):
+        if not has_scope and (strict_scope_gate or not requires_human):
             return ReasoningBridgeResult(
                 session_id=session_id,
                 intent=intent,
@@ -170,7 +214,7 @@ class ReasoningWorkflowBridge:
                 direct_response=direct_response,
                 tool_name=tool_name,
                 permission_granted=False,
-                approval_required=requires_human_approval,
+                approval_required=requires_human,
                 status="permission_denied",
                 error=(
                     f"Permission denied for tool '{tool_name}'; required scope "
@@ -178,10 +222,27 @@ class ReasoningWorkflowBridge:
                 ),
             )
 
-        # Normalize parameters for mock file.search / calc.evaluate when coming from reasoning
-        normalized_params = dict(tool_params)
-        if tool_name == "file.search" and "query" in normalized_params and "pattern" not in normalized_params:
-            normalized_params["pattern"] = str(normalized_params.pop("query"))
+        # Normalize and strictly validate LLM tool_parameters before WorkflowPlan creation
+        try:
+            normalized_params = self.registry.normalize_and_validate_parameters(
+                tool_name=tool_name,
+                raw_parameters=raw_tool_params,
+                strip_extra=True,
+            )
+        except ToolParameterError as exc:
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent=intent,
+                requires_tool=True,
+                direct_response=direct_response,
+                tool_name=tool_name,
+                permission_granted=has_scope,
+                approval_required=requires_human,
+                plan_created=False,
+                executed=False,
+                status="invalid_parameters",
+                error=str(exc),
+            )
 
         step = WorkflowStep(
             id=f"step-{uuid.uuid4().hex[:8]}",
@@ -311,6 +372,41 @@ class ReasoningWorkflowBridge:
                     permission_granted=False,
                     status="tool_not_registered",
                     error=f"Tool '{step.tool_name}' is not registered in the allow-list.",
+                )
+
+        try:
+            PlanValidator.validate_policy(steps, registry=self.registry)
+        except PolicyViolationError as exc:
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent="MULTI_STEP_WORKFLOW",
+                requires_tool=True,
+                tool_name=exc.tool_name,
+                permission_granted=False,
+                plan_created=False,
+                executed=False,
+                status="policy_violation",
+                error=str(exc),
+            )
+
+        for step in steps:
+            try:
+                step.parameters = self.registry.normalize_and_validate_parameters(
+                    tool_name=step.tool_name,
+                    raw_parameters=step.parameters,
+                    strip_extra=True,
+                )
+            except ToolParameterError as exc:
+                return ReasoningBridgeResult(
+                    session_id=session_id,
+                    intent="MULTI_STEP_WORKFLOW",
+                    requires_tool=True,
+                    tool_name=step.tool_name,
+                    permission_granted=False,
+                    plan_created=False,
+                    executed=False,
+                    status="invalid_parameters",
+                    error=str(exc),
                 )
 
         scopes = set(granted_scopes) if granted_scopes is not None else {PermissionScope.READ_ONLY}

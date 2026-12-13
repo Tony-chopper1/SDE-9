@@ -7,6 +7,7 @@ and validates caller permission scopes before execution.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Collection, Dict, List, Optional, Set
 
 from packages.agentic_workflow.models import PermissionScope, SafetyLevel, ToolSpec
@@ -253,3 +254,173 @@ class ToolRegistry:
                                 f"got {type(val).__name__}"
                             ),
                         )
+
+    # ------------------------------------------------------------------
+    # LLM / Local-Model Parameter Normalization & Safe Validation
+    # ------------------------------------------------------------------
+
+    _PARAMETER_ALIASES: Dict[str, Dict[str, str]] = {
+        "file.search": {
+            "query": "pattern",
+            "dir": "directory",
+            "path": "directory",
+            "limit": "max_results",
+        },
+        "calc.evaluate": {
+            "expr": "expression",
+            "formula": "expression",
+            "math": "expression",
+        },
+        "file.move": {
+            "src": "source",
+            "dst": "destination",
+            "dest": "destination",
+        },
+    }
+
+    @staticmethod
+    def _coerce_parameter_value(
+        tool_name: str, param_name: str, val: Any, expected_type: Any
+    ) -> Any:
+        """Safely coerce unambiguous scalar representations from local LLM outputs."""
+        if expected_type is Any:
+            return val
+        if expected_type is int:
+            if isinstance(val, bool):
+                raise ToolParameterError(
+                    tool_name=tool_name,
+                    message=f"Parameter '{param_name}' expected int, got bool",
+                )
+            if isinstance(val, int):
+                return val
+            if isinstance(val, str):
+                stripped = val.strip()
+                if stripped.lstrip("+-").isdigit():
+                    return int(stripped)
+                raise ToolParameterError(
+                    tool_name=tool_name,
+                    message=f"Parameter '{param_name}' expected int, got non-numeric string",
+                )
+        if expected_type is bool:
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                lowered = val.strip().lower()
+                if lowered == "true":
+                    return True
+                if lowered == "false":
+                    return False
+                raise ToolParameterError(
+                    tool_name=tool_name,
+                    message=f"Parameter '{param_name}' expected bool, got invalid string",
+                )
+        if expected_type is str:
+            if isinstance(val, str):
+                return val
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return str(val)
+            raise ToolParameterError(
+                tool_name=tool_name,
+                message=f"Parameter '{param_name}' expected str, got {type(val).__name__}",
+            )
+        return val
+
+    def normalize_and_validate_parameters(
+        self,
+        tool_name: str,
+        raw_parameters: Any,
+        strip_extra: bool = True,
+    ) -> Dict[str, Any]:
+        """Normalize malformed/extra LLM tool_parameters and validate strictly.
+
+        Handles common local-model quirks (``None``, JSON-encoded strings, known
+        parameter aliases, string-encoded ints/bools, extra hallucinated keys)
+        and fails closed with :class:`ToolParameterError` on invalid input.
+        """
+        spec = self.get_spec(tool_name)
+
+        if raw_parameters is None:
+            params: Dict[str, Any] = {}
+        elif isinstance(raw_parameters, str):
+            try:
+                parsed = json.loads(raw_parameters)
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise ToolParameterError(
+                    tool_name=tool_name,
+                    message="tool_parameters string is not valid JSON.",
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise ToolParameterError(
+                    tool_name=tool_name,
+                    message=f"tool_parameters must decode to a JSON object, got {type(parsed).__name__}.",
+                )
+            params = dict(parsed)
+        elif isinstance(raw_parameters, dict):
+            params = dict(raw_parameters)
+        else:
+            raise ToolParameterError(
+                tool_name=tool_name,
+                message=f"tool_parameters must be a dict, got {type(raw_parameters).__name__}.",
+            )
+
+        if not all(isinstance(k, str) for k in params.keys()):
+            raise ToolParameterError(
+                tool_name=tool_name,
+                message="All parameter keys must be strings.",
+            )
+
+        # Map harmless aliases when the canonical key is absent
+        aliases = self._PARAMETER_ALIASES.get(tool_name, {})
+        for alias_key, canonical_key in aliases.items():
+            if alias_key in params and canonical_key not in params:
+                params[canonical_key] = params.pop(alias_key)
+
+        req_map: Dict[str, Any] = (
+            dict(spec.required_parameters)
+            if isinstance(spec.required_parameters, dict)
+            else {k: Any for k in spec.required_parameters}
+        )
+        opt_map: Dict[str, Any] = dict(spec.optional_parameters)
+        allowed_keys: Set[str] = (
+            set(req_map.keys()) | set(opt_map.keys()) | set(spec.parameters.keys())
+        )
+
+        if strip_extra:
+            params = {k: v for k, v in params.items() if k in allowed_keys}
+
+        # Coerce declared scalar types
+        type_map = {**opt_map, **req_map}
+        for key, expected_type in type_map.items():
+            if key in params:
+                params[key] = self._coerce_parameter_value(
+                    tool_name, key, params[key], expected_type
+                )
+
+        # Run canonical schema validation
+        self.validate_parameters(tool_name, params)
+
+        # Fail-closed safety checks on string inputs before plan creation
+        for key, val in params.items():
+            if isinstance(val, str):
+                if "\x00" in val:
+                    raise ToolParameterError(
+                        tool_name=tool_name,
+                        message=f"Parameter '{key}' contains disallowed null bytes.",
+                    )
+                if tool_name in ("file.search", "file.move") and ".." in val.replace("\\", "/").split("/"):
+                    raise ToolParameterError(
+                        tool_name=tool_name,
+                        message=f"Parameter '{key}' contains disallowed path traversal ('..').",
+                    )
+        if tool_name == "calc.evaluate" and len(params.get("expression", "")) > 500:
+            raise ToolParameterError(
+                tool_name=tool_name,
+                message="Parameter 'expression' exceeds maximum length (500 chars).",
+            )
+        if tool_name == "file.search" and "max_results" in params and params["max_results"] < 0:
+            raise ToolParameterError(
+                tool_name=tool_name,
+                message="Parameter 'max_results' must be non-negative.",
+            )
+
+        return params

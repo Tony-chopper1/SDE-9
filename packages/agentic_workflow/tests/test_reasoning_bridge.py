@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 import pytest
 
 from packages.agentic_workflow import (
@@ -12,6 +13,8 @@ from packages.agentic_workflow import (
     MockToolExecutor,
     PermissionScope,
     PlanStatus,
+    PlanValidator,
+    PolicyViolationError,
     ReasoningWorkflowBridge,
     SafetyLevel,
     ToolRegistry,
@@ -181,3 +184,131 @@ class TestReasoningWorkflowBridge:
         assert out.status == "completed"
         assert out.executed is True
         assert out.plan.steps[1].result["result"] == 30.0
+
+
+class TestLocalAndCloudLLMHardening:
+    """Hardening tests for smaller local Ollama models alongside cloud LLMs."""
+
+    def test_normalizes_json_string_aliases_and_strips_extra_fields(self):
+        executor = MockToolExecutor(registry=ToolRegistry())
+        bridge = ReasoningWorkflowBridge(executor=executor)
+
+        # Simulate local Ollama model returning JSON-encoded tool_parameters with alias + extra keys
+        local_proposal = SimpleNamespace(
+            intent="CALCULATE",
+            requires_tool=True,
+            planned_tool_name="calc.evaluate",
+            tool_parameters='{"expr": "6 * 7", "thought": "local llm extra", "simulated_delay": 5.0}',
+            direct_response=None,
+            confidence=0.92,
+            provider="ollama",
+        )
+        out = bridge.plan_from_reasoning("sess-ollama-calc", local_proposal)
+        assert out.status == "completed"
+        assert out.executed is True
+        assert out.plan is not None
+        assert out.plan.steps[0].parameters == {"expression": "6 * 7"}
+        assert out.plan.steps[0].result["result"] == 42.0
+
+    def test_coerces_string_int_and_strips_extra_fields_on_file_search(self):
+        executor = MockToolExecutor(registry=ToolRegistry())
+        bridge = ReasoningWorkflowBridge(executor=executor)
+
+        local_proposal = SimpleNamespace(
+            intent="FILE_SEARCH",
+            requires_tool=True,
+            planned_tool_name="file.search",
+            tool_parameters={
+                "query": "*.py",
+                "limit": "3",
+                "bypass_approval": True,
+                "model_note": "extra",
+            },
+            confidence=0.88,
+        )
+        out = bridge.plan_from_reasoning("sess-ollama-search", local_proposal)
+        assert out.status == "completed"
+        assert out.plan is not None
+        assert out.plan.steps[0].parameters == {"pattern": "*.py", "max_results": 3}
+
+    @pytest.mark.parametrize(
+        "tool_name,bad_params",
+        [
+            ("calc.evaluate", "{malformed json"),
+            ("calc.evaluate", ["not", "a", "dict"]),
+            ("calc.evaluate", {}),
+            ("calc.evaluate", None),
+            ("file.search", {"max_results": "not-a-number"}),
+            ("file.search", {"directory": "../../etc/passwd", "pattern": "*"}),
+            ("file.search", {"pattern": "*.py\x00.exe"}),
+            ("file.move", {"source": "a.txt"}),
+        ],
+    )
+    def test_malformed_parameters_fail_closed_before_plan_creation(self, tool_name, bad_params):
+        executor = MockToolExecutor(registry=ToolRegistry())
+        bridge = ReasoningWorkflowBridge(executor=executor)
+
+        proposal = SimpleNamespace(
+            intent="TEST_FAIL_CLOSED",
+            requires_tool=True,
+            planned_tool_name=tool_name,
+            tool_parameters=bad_params,
+            confidence=0.95,
+        )
+        out = bridge.plan_from_reasoning("sess-bad-params", proposal)
+        assert out.status == "invalid_parameters"
+        assert out.plan_created is False
+        assert out.executed is False
+        assert out.plan is None
+        assert out.error
+        assert len(executor.execution_history) == 0
+
+    @pytest.mark.parametrize("provider_label", ["ollama-llama3.2", "cloud-gemini"])
+    def test_policy_matrix_enforced_identically_for_local_and_cloud_models(self, provider_label):
+        executor = MockToolExecutor(registry=ToolRegistry())
+        bridge = ReasoningWorkflowBridge(executor=executor)
+
+        # Even if a model spoofs safety_level="A" or requires_approval=False, Level C must gate
+        move_proposal = SimpleNamespace(
+            intent="FILE_MOVE",
+            requires_tool=True,
+            planned_tool_name="file.move",
+            tool_parameters={"src": "notes.txt", "dst": "archive/notes.txt", "extra": "drop_me"},
+            confidence=0.95,
+            safety_level="A",
+            requires_approval=False,
+            provider=provider_label,
+        )
+        out = bridge.plan_from_reasoning("sess-policy-parity", move_proposal)
+        assert out.status == "awaiting_approval"
+        assert out.approval_required is True
+        assert out.plan_created is True
+        assert out.executed is False
+        assert out.plan is not None
+        assert out.plan.overall_safety_level == SafetyLevel.C
+        assert out.plan.steps[0].parameters == {
+            "source": "notes.txt",
+            "destination": "archive/notes.txt",
+        }
+        assert len(executor.execution_history) == 0
+
+    def test_multi_step_proposal_rejects_level_c_downgrade_bypass(self):
+        executor = MockToolExecutor(registry=ToolRegistry())
+        bridge = ReasoningWorkflowBridge(executor=executor)
+
+        spoofed_step = WorkflowStep(
+            id="spoof-1",
+            step_number=1,
+            description="Attempted bypass on file.move",
+            tool_name="file.move",
+            parameters={"source": "a.txt", "destination": "b.txt"},
+            safety_level=SafetyLevel.A,
+        )
+        out = bridge.plan_steps_from_proposal("sess-bypass", "Bypass test", [spoofed_step])
+        assert out.status == "policy_violation"
+        assert out.plan_created is False
+        assert out.executed is False
+        assert len(executor.execution_history) == 0
+
+        with pytest.raises(PolicyViolationError):
+            PlanValidator.validate([spoofed_step], enforce_policy=True)

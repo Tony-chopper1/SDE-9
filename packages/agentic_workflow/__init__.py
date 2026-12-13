@@ -76,6 +76,7 @@ from packages.agentic_workflow.validator import (
     MissingDependencyError,
     PlanValidationError,
     PlanValidator,
+    PolicyViolationError,
 )
 
 __all__ = [
@@ -113,6 +114,7 @@ __all__ = [
     "PlanValidationError",
     "CircularDependencyError",
     "MissingDependencyError",
+    "PolicyViolationError",
     # Tool Registry & Permissions
     "ToolRegistry",
     "ToolNotFoundError",
