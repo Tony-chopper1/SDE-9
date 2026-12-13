@@ -1,7 +1,8 @@
 
 """
 SDK-9 AI Voice Co-Pilot - Backend Gateway
-Week 3: Health aggregation, rate limiting and request tracing.
+Week 3: Health aggregation, rate limiting, request tracing,
+hybrid LLM routing and chat API.
 """
 
 import importlib.util
@@ -11,6 +12,7 @@ import time
 from collections import deque
 from uuid import uuid4
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -23,10 +25,18 @@ from backend.api.pipeline import router as pipeline_router
 from backend.api.approvals import router as approvals_router
 from backend.api.context import router as context_router
 from backend.api.stt import router as stt_router
+
 from backend.schemas.api_schemas import (
     StandardResponse,
     APIError,
     ChatRequest,
+    ChatResponseData,
+)
+
+from packages.context_reasoning import (
+    HybridLLMRouter,
+    MockReasoningService,
+    ReasoningRequest,
 )
 
 load_dotenv()
@@ -35,6 +45,13 @@ mock_mode_value = os.getenv("MOCK_MODE", "true").strip().lower()
 
 if mock_mode_value not in {"true", "1", "yes", "false", "0", "no"}:
     raise ValueError("MOCK_MODE must be true or false")
+
+
+def mock_mode_enabled() -> bool:
+    return os.getenv("MOCK_MODE", "true").strip().lower() in {
+        "true", "1", "yes", "on"
+    }
+
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("backend.gateway")
@@ -45,12 +62,92 @@ app = FastAPI(
     description="API Gateway for AI Voice Co-Pilot",
 )
 
-app.state.mock_mode = mock_mode_value in {"true", "1", "yes"}
-
+app.state.mock_mode = mock_mode_enabled()
 app.state.rate_limit_requests = {}
 app.state.rate_limit_max = 120
 app.state.rate_limit_window = 60
 
+
+# ---------------------------------------------------------
+# Provider telemetry
+# ---------------------------------------------------------
+
+def get_stt_provider() -> str:
+    """Resolve the configured STT provider."""
+
+    if mock_mode_enabled():
+        return "mock"
+
+    provider = os.getenv("STT_PROVIDER", "auto").strip().lower()
+
+    if provider == "auto":
+        if os.getenv("OPENAI_API_KEY", "").strip():
+            return "openai"
+        return "local_whisper"
+
+    if provider in {"local_whisper", "openai", "mock"}:
+        return provider
+
+    return "unknown"
+
+
+def is_cloud_api_configured() -> bool:
+    """Check cloud API configuration without exposing API keys."""
+
+    return bool(
+        os.getenv("OPENAI_API_KEY", "").strip()
+        or os.getenv("GEMINI_API_KEY", "").strip()
+    )
+
+
+def check_ollama_reachable() -> bool:
+    """Check whether the local Ollama service is reachable."""
+
+    base_url = (
+        os.getenv("OLLAMA_BASE_URL")
+        or os.getenv("OLLAMA_HOST")
+        or "http://localhost:11434"
+    ).strip().rstrip("/")
+
+    if base_url.endswith("/api/tags"):
+        health_url = base_url
+    else:
+        health_url = f"{base_url}/api/tags"
+
+    try:
+        response = httpx.get(
+            health_url,
+            timeout=0.5,
+        )
+        return response.status_code == 200
+    except Exception:
+        return False
+
+
+def get_provider_telemetry() -> dict:
+    """Return safe provider status information."""
+
+    is_mock = mock_mode_enabled()
+    cloud_configured = is_cloud_api_configured()
+
+    if is_mock:
+        routing_mode = "mock"
+    elif cloud_configured:
+        routing_mode = "hybrid"
+    else:
+        routing_mode = "local_only"
+
+    return {
+        "stt_provider": get_stt_provider(),
+        "ollama_reachable": check_ollama_reachable(),
+        "cloud_api_configured": cloud_configured,
+        "routing_mode": routing_mode,
+    }
+
+
+# ---------------------------------------------------------
+# Error response handling
+# ---------------------------------------------------------
 
 def create_error_response(
     request: Request,
@@ -91,16 +188,26 @@ def create_error_response(
     )
 
 
+# ---------------------------------------------------------
+# Request logging and rate limiting
+# ---------------------------------------------------------
+
 @app.middleware("http")
 async def request_logging_middleware(
     request: Request,
     call_next,
 ) -> Response:
+
     start_time = time.perf_counter()
 
-    request_id = request.headers.get("X-Request-ID") or str(uuid4())
+    request_id = (
+        request.headers.get("X-Request-ID")
+        or str(uuid4())
+    )
+
     correlation_id = (
-        request.headers.get("X-Correlation-ID") or request_id
+        request.headers.get("X-Correlation-ID")
+        or request_id
     )
 
     request.state.request_id = request_id
@@ -109,6 +216,7 @@ async def request_logging_middleware(
     response = None
 
     if request.url.path == "/api/v1/pipeline/process":
+
         client_ip = (
             request.client.host
             if request.client
@@ -116,6 +224,7 @@ async def request_logging_middleware(
         )
 
         now = time.monotonic()
+
         requests = app.state.rate_limit_requests.setdefault(
             client_ip,
             deque(),
@@ -127,6 +236,7 @@ async def request_logging_middleware(
             requests.popleft()
 
         if len(requests) >= app.state.rate_limit_max:
+
             response = create_error_response(
                 request=request,
                 status_code=429,
@@ -134,14 +244,18 @@ async def request_logging_middleware(
                 message="Too many pipeline requests. Please try again later.",
                 retryable=True,
             )
+
             response.headers["Retry-After"] = str(window)
+
         else:
             requests.append(now)
 
     if response is None:
         response = await call_next(request)
 
-    duration_ms = (time.perf_counter() - start_time) * 1000
+    duration_ms = (
+        time.perf_counter() - start_time
+    ) * 1000
 
     logger.info(
         "request_completed method=%s path=%s status=%s "
@@ -161,11 +275,16 @@ async def request_logging_middleware(
     return response
 
 
+# ---------------------------------------------------------
+# Exception handlers
+# ---------------------------------------------------------
+
 @app.exception_handler(HTTPException)
 async def http_exception_handler(
     request: Request,
     exc: HTTPException,
 ):
+
     safe_messages = {
         400: "Bad request",
         401: "Authentication required",
@@ -176,6 +295,7 @@ async def http_exception_handler(
         422: "Request validation failed",
         429: "Too many requests",
         501: "This feature is not implemented yet",
+        503: "The requested service is temporarily unavailable",
     }
 
     return create_error_response(
@@ -186,7 +306,10 @@ async def http_exception_handler(
             exc.status_code,
             "The request could not be completed",
         ),
-        retryable=exc.status_code == 429 or exc.status_code >= 500,
+        retryable=(
+            exc.status_code == 429
+            or exc.status_code >= 500
+        ),
     )
 
 
@@ -195,12 +318,17 @@ async def validation_exception_handler(
     request: Request,
     exc: RequestValidationError,
 ):
+
     safe_errors = [
         {
             "location": [
-                str(part) for part in item.get("loc", [])
+                str(part)
+                for part in item.get("loc", [])
             ],
-            "type": item.get("type", "validation_error"),
+            "type": item.get(
+                "type",
+                "validation_error",
+            ),
         }
         for item in exc.errors()
     ]
@@ -220,6 +348,7 @@ async def unexpected_exception_handler(
     request: Request,
     exc: Exception,
 ):
+
     correlation_id = getattr(
         request.state,
         "correlation_id",
@@ -240,6 +369,10 @@ async def unexpected_exception_handler(
     )
 
 
+# ---------------------------------------------------------
+# CORS and routers
+# ---------------------------------------------------------
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -256,7 +389,12 @@ app.include_router(context_router)
 app.include_router(stt_router)
 
 
+# ---------------------------------------------------------
+# Component health
+# ---------------------------------------------------------
+
 def get_component_health():
+
     components = {
         "audio": "packages.audio",
         "speech_to_text": "packages.speech_to_text",
@@ -268,17 +406,31 @@ def get_component_health():
     results = {}
 
     for name, module_name in components.items():
+
         try:
-            available = importlib.util.find_spec(module_name) is not None
-        except (ImportError, ModuleNotFoundError, ValueError):
+            available = (
+                importlib.util.find_spec(module_name)
+                is not None
+            )
+        except (
+            ImportError,
+            ModuleNotFoundError,
+            ValueError,
+        ):
             available = False
 
         results[name] = (
-            "healthy" if available else "unavailable"
+            "healthy"
+            if available
+            else "unavailable"
         )
 
     return results
 
+
+# ---------------------------------------------------------
+# OpenAPI examples
+# ---------------------------------------------------------
 
 HEALTH_EXAMPLE = {
     "success": True,
@@ -293,6 +445,10 @@ HEALTH_EXAMPLE = {
             "agentic_workflow": "healthy",
             "pipeline": "healthy",
         },
+        "stt_provider": "mock",
+        "ollama_reachable": False,
+        "cloud_api_configured": False,
+        "routing_mode": "mock",
     },
     "error": None,
     "timestamp": 1795590000.0,
@@ -318,28 +474,31 @@ READY_EXAMPLE = {
 }
 
 
-ERROR_EXAMPLE = {
-    "success": False,
-    "data": None,
-    "error": {
-        "code": "HTTP_501",
-        "message_safe_for_user": "This feature is not implemented yet",
-        "retryable": False,
-        "correlation_id": "123e4567-e89b-12d3-a456-426614174001",
-        "details_redacted": None,
+CHAT_EXAMPLE = {
+    "success": True,
+    "data": {
+        "request_id": "123e4567-e89b-12d3-a456-426614174001",
+        "status": "completed",
+        "response": "Example assistant response",
+        "requires_approval": False,
     },
+    "error": None,
     "timestamp": 1795590000.0,
 }
 
+
+# ---------------------------------------------------------
+# Health endpoint
+# ---------------------------------------------------------
 
 @app.get(
     "/api/v1/health",
     response_model=StandardResponse,
     summary="Check service health",
-    description="Checks the availability of backend components.",
+    description="Checks backend components and provider telemetry.",
     responses={
         200: {
-            "description": "Health status",
+            "description": "Health status and provider telemetry",
             "content": {
                 "application/json": {
                     "example": HEALTH_EXAMPLE,
@@ -349,7 +508,9 @@ ERROR_EXAMPLE = {
     },
 )
 def health_check():
+
     components = get_component_health()
+    telemetry = get_provider_telemetry()
 
     all_healthy = all(
         status == "healthy"
@@ -359,13 +520,22 @@ def health_check():
     return StandardResponse(
         success=all_healthy,
         data={
-            "status": "healthy" if all_healthy else "degraded",
+            "status": (
+                "healthy"
+                if all_healthy
+                else "degraded"
+            ),
             "service": "sdk-9-voicebot",
-            "mock_mode": app.state.mock_mode,
+            "mock_mode": mock_mode_enabled(),
             "components": components,
+            **telemetry,
         },
     )
 
+
+# ---------------------------------------------------------
+# Readiness endpoints
+# ---------------------------------------------------------
 
 @app.get(
     "/api/v1/ready",
@@ -388,18 +558,9 @@ def health_check():
     response_model=StandardResponse,
     summary="Check API readiness",
     description="Checks whether all required components are ready.",
-    responses={
-        200: {
-            "description": "Readiness status",
-            "content": {
-                "application/json": {
-                    "example": READY_EXAMPLE,
-                }
-            },
-        },
-    },
 )
 def readiness_check():
+
     components = get_component_health()
 
     all_ready = all(
@@ -410,19 +571,30 @@ def readiness_check():
     return StandardResponse(
         success=all_ready,
         data={
-            "status": "ready" if all_ready else "not_ready",
+            "status": (
+                "ready"
+                if all_ready
+                else "not_ready"
+            ),
             "service": "sdk-9-voicebot",
-            "mock_mode": app.state.mock_mode,
+            "mock_mode": mock_mode_enabled(),
             "components": components,
         },
     )
 
 
+# ---------------------------------------------------------
+# Chat endpoint
+# ---------------------------------------------------------
+
 @app.post(
     "/api/v1/ai/chat",
     response_model=StandardResponse,
     summary="Send a chat message",
-    description="Chat endpoint reserved for a future implementation.",
+    description=(
+        "Processes a chat message using mock "
+        "or hybrid LLM reasoning."
+    ),
     openapi_extra={
         "requestBody": {
             "content": {
@@ -431,8 +603,12 @@ def readiness_check():
                         "chat_request": {
                             "summary": "Send a message",
                             "value": {
-                                "session_id": "123e4567-e89b-12d3-a456-426614174000",
-                                "message": "Hello, how can you help me?",
+                                "session_id": (
+                                    "123e4567-e89b-12d3-a456-426614174000"
+                                ),
+                                "message": (
+                                    "Hello, how can you help me?"
+                                ),
                                 "context_id": None,
                             },
                         }
@@ -443,67 +619,100 @@ def readiness_check():
     },
     responses={
         200: {
-            "description": "Example of the standard successful chat response format",
+            "description": "Successful chat response",
             "content": {
                 "application/json": {
-                    "example": {
-                        "success": True,
-                        "data": {
-                            "request_id": "123e4567-e89b-12d3-a456-426614174001",
-                            "status": "completed",
-                            "response": "Example assistant response",
-                            "requires_approval": False,
-                        },
-                        "error": None,
-                        "timestamp": 1795590000.0,
-                    }
-                }
-            },
-        },
-        501: {
-            "description": "Chat implementation is pending",
-            "content": {
-                "application/json": {
-                    "example": ERROR_EXAMPLE,
+                    "example": CHAT_EXAMPLE,
                 }
             },
         },
         422: {
             "description": "Invalid chat request",
-            "content": {
-                "application/json": {
-                    "example": {
-                        "success": False,
-                        "data": None,
-                        "error": {
-                            "code": "VALIDATION_ERROR",
-                            "message_safe_for_user": "Request validation failed",
-                            "retryable": False,
-                            "correlation_id": "123e4567-e89b-12d3-a456-426614174001",
-                            "details_redacted": {
-                                "errors": [
-                                    {
-                                        "location": ["body", "message"],
-                                        "type": "missing",
-                                    }
-                                ]
-                            },
-                        },
-                        "timestamp": 1795590000.0,
-                    }
-                }
-            },
+        },
+        503: {
+            "description": "The reasoning service is unavailable",
         },
     },
 )
 def chat_endpoint(req: ChatRequest):
-    raise HTTPException(
-        status_code=501,
-        detail="Chat endpoint implementation pending",
+
+    request_id = str(uuid4())
+
+    try:
+
+        if mock_mode_enabled():
+
+            reasoning_service = MockReasoningService()
+
+            reasoning_result = reasoning_service.reason(
+                ReasoningRequest(
+                    session_id=req.session_id,
+                    query=req.message,
+                )
+            )
+
+            assistant_response = (
+                reasoning_result.direct_response
+                or "I understood your message. How can I help?"
+            )
+
+            requires_approval = bool(
+                reasoning_result.requires_tool
+            )
+
+        else:
+
+            router = HybridLLMRouter.from_env()
+
+            outcome = router.complete_with_metadata(
+                prompt=(
+                    "Respond helpfully to the user's request:\n"
+                    f"{req.message}"
+                ),
+                query=req.message,
+                timeout=30.0,
+            )
+
+            assistant_response = outcome.content
+            requires_approval = False
+
+            logger.info(
+                "chat_completed request_id=%s provider=%s route_reason=%s",
+                request_id,
+                outcome.provider_used,
+                outcome.route_reason,
+            )
+
+    except Exception:
+        logger.warning(
+            "chat_service_unavailable request_id=%s",
+            request_id,
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="The reasoning service is temporarily unavailable",
+        )
+
+    chat_data = ChatResponseData(
+        request_id=request_id,
+        status="completed",
+        response=assistant_response,
+        requires_approval=requires_approval,
+    )
+
+    return StandardResponse(
+        success=True,
+        data=chat_data,
     )
 
 
+# ---------------------------------------------------------
+# Application launcher
+# ---------------------------------------------------------
+
 if __name__ == "__main__":
+
     from backend.launcher import run_server
 
     run_server()

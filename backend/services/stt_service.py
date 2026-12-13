@@ -1,9 +1,8 @@
-"""
-Backend Speech-to-Text Service (Phase 4).
 
-Accepts validated recorded audio bytes (e.g. MediaRecorder WebM/WAV/OGG from
-Electron), dispatches to a configurable OpenAI-compatible / Whisper STT endpoint,
-and falls back gracefully to FakeTranscriberService in offline/mock mode.
+"""
+Backend Speech-to-Text Service.
+
+Supports mock, local Whisper, and OpenAI-compatible transcription.
 """
 
 from __future__ import annotations
@@ -17,12 +16,16 @@ from typing import Any, Dict, Optional
 import httpx
 
 from packages.context_reasoning import get_redacting_logger
-from packages.speech_to_text import FakeTranscriberService
+from packages.speech_to_text import (
+    FakeTranscriberService,
+    LocalOpenWhisperTranscriber,
+    LocalWhisperConfig,
+)
 from packages.speech_to_text.models import TranscriptSegment
 
 _stt_logger = get_redacting_logger(__name__)
 
-MAX_AUDIO_UPLOAD_BYTES = 3_000_000  # 3 MB strict decoded audio cap
+MAX_AUDIO_UPLOAD_BYTES = 3_000_000
 
 ALLOWED_AUDIO_MIME_EXTENSIONS: Dict[str, str] = {
     "audio/webm": "audio.webm",
@@ -38,7 +41,7 @@ ALLOWED_AUDIO_MIME_EXTENSIONS: Dict[str, str] = {
 
 
 def decode_and_validate_audio(audio_base64: str) -> bytes:
-    """Decode and validate a Base64-encoded audio recording without touching disk."""
+    """Decode and validate a Base64-encoded audio recording."""
     raw = (audio_base64 or "").strip()
     if raw.startswith("data:") and "," in raw:
         raw = raw.split(",", 1)[1]
@@ -53,7 +56,8 @@ def decode_and_validate_audio(audio_base64: str) -> bytes:
 
     if len(decoded) > MAX_AUDIO_UPLOAD_BYTES:
         raise ValueError(
-            f"Audio upload exceeds maximum size limit of {MAX_AUDIO_UPLOAD_BYTES} bytes"
+            f"Audio upload exceeds maximum size limit of "
+            f"{MAX_AUDIO_UPLOAD_BYTES} bytes"
         )
 
     return decoded
@@ -61,9 +65,9 @@ def decode_and_validate_audio(audio_base64: str) -> bytes:
 
 @dataclass
 class STTProviderConfig:
-    """Environment configuration for Speech-to-Text transcription."""
+    """Environment configuration for Speech-to-Text."""
 
-    provider: str = "auto"  # 'auto' | 'openai' | 'mock'
+    provider: str = "auto"
     mock_mode: bool = True
     api_key: str = ""
     base_url: str = "https://api.openai.com/v1"
@@ -73,21 +77,33 @@ class STTProviderConfig:
     @classmethod
     def from_env(cls) -> "STTProviderConfig":
         raw_mock = os.getenv("MOCK_MODE", "true").strip().lower()
-        mock_mode = raw_mock in {"true", "1", "yes"}
+        mock_mode = raw_mock in {"true", "1", "yes", "on"}
+
         provider = os.getenv("STT_PROVIDER", "auto").strip().lower()
+        if provider not in {"auto", "local_whisper", "openai", "mock"}:
+            raise ValueError(
+                "STT_PROVIDER must be auto, local_whisper, openai, or mock"
+            )
+
         api_key = (
             os.getenv("WHISPER_API_KEY")
             or os.getenv("OPENAI_API_KEY")
             or ""
         ).strip()
+
         base_url = (
             os.getenv("STT_BASE_URL")
             or os.getenv("OPENAI_BASE_URL")
             or "https://api.openai.com/v1"
         ).strip().rstrip("/")
+
         model = (os.getenv("STT_MODEL") or "whisper-1").strip()
+
         try:
-            timeout_s = max(2.0, min(60.0, float(os.getenv("STT_TIMEOUT_SECONDS", "20.0"))))
+            timeout_s = max(
+                2.0,
+                min(60.0, float(os.getenv("STT_TIMEOUT_SECONDS", "20.0"))),
+            )
         except ValueError:
             timeout_s = 20.0
 
@@ -102,10 +118,72 @@ class STTProviderConfig:
 
 
 class SpeechTranscriptionService:
-    """Routes uploaded audio to configured STT API or deterministic mock fallback."""
+    """Routes audio to mock, local Whisper, or OpenAI Whisper."""
 
-    def __init__(self, fallback_transcriber: Optional[FakeTranscriberService] = None) -> None:
-        self.fallback_transcriber = fallback_transcriber or FakeTranscriberService()
+    def __init__(
+        self,
+        fallback_transcriber: Optional[FakeTranscriberService] = None,
+        local_transcriber: Optional[LocalOpenWhisperTranscriber] = None,
+    ) -> None:
+        self.fallback_transcriber = (
+            fallback_transcriber or FakeTranscriberService()
+        )
+        self.local_transcriber = local_transcriber
+
+    def _mock_result(
+        self,
+        audio_bytes: bytes,
+        phrase_index: int,
+        is_fallback: bool = False,
+    ) -> Dict[str, Any]:
+        segments = self.fallback_transcriber.transcribe(
+            audio_bytes,
+            phrase_index=phrase_index,
+        )
+        text = " ".join(s.text for s in segments).strip() or "No speech detected"
+
+        return {
+            "text": text,
+            "segments": [s.model_dump(mode="json") for s in segments],
+            "confidence": segments[0].confidence if segments else 0.0,
+            "provider": "mock_fallback" if is_fallback else "mock",
+            "model_name": "fake-transcriber-v1",
+            "is_fallback": is_fallback,
+            "mock_mode": True,
+            "received_bytes": len(audio_bytes),
+        }
+
+    def _local_result(
+        self,
+        audio_bytes: bytes,
+        mime_type: str,
+        phrase_index: int,
+        language: str,
+    ) -> Dict[str, Any]:
+        if self.local_transcriber is None:
+            local_config = LocalWhisperConfig.from_env()
+            self.local_transcriber = LocalOpenWhisperTranscriber(
+                config=local_config
+            )
+
+        segments = self.local_transcriber.transcribe(
+            audio_bytes,
+            phrase_index=phrase_index,
+            mime_type=mime_type,
+            language=language,
+        )
+        text = " ".join(s.text for s in segments).strip() or "No speech detected"
+
+        return {
+            "text": text,
+            "segments": [s.model_dump(mode="json") for s in segments],
+            "confidence": segments[0].confidence if segments else 0.0,
+            "provider": "local_whisper",
+            "model_name": LocalWhisperConfig.from_env().model_size,
+            "is_fallback": False,
+            "mock_mode": False,
+            "received_bytes": len(audio_bytes),
+        }
 
     def transcribe_audio(
         self,
@@ -117,6 +195,7 @@ class SpeechTranscriptionService:
         config: Optional[STTProviderConfig] = None,
     ) -> Dict[str, Any]:
         cfg = config or STTProviderConfig.from_env()
+
         clean_mime = (mime_type or "audio/webm").strip().lower()
         base_mime = clean_mime.split(";", 1)[0]
         filename = ALLOWED_AUDIO_MIME_EXTENSIONS.get(
@@ -124,23 +203,61 @@ class SpeechTranscriptionService:
             ALLOWED_AUDIO_MIME_EXTENSIONS.get(base_mime, "audio.webm"),
         )
 
-        use_live_whisper = (
-            cfg.provider == "openai"
-            or (cfg.provider == "auto" and not cfg.mock_mode and bool(cfg.api_key))
-        )
+        if cfg.mock_mode or cfg.provider == "mock":
+            return self._mock_result(audio_bytes, phrase_index)
 
-        if use_live_whisper and cfg.api_key:
+        selected_provider = cfg.provider
+        if selected_provider == "auto":
+            selected_provider = "openai" if cfg.api_key else "local_whisper"
+
+        if selected_provider == "local_whisper":
+            try:
+                return self._local_result(
+                    audio_bytes,
+                    clean_mime,
+                    phrase_index,
+                    language,
+                )
+            except Exception as exc:
+                _stt_logger.warning(
+                    "Local STT failed: %s",
+                    type(exc).__name__,
+                )
+                return self._mock_result(
+                    audio_bytes,
+                    phrase_index,
+                    is_fallback=True,
+                )
+
+        if selected_provider == "openai":
+            if not cfg.api_key:
+                _stt_logger.warning(
+                    "OpenAI STT selected without an API key"
+                )
+                return self._mock_result(
+                    audio_bytes,
+                    phrase_index,
+                    is_fallback=True,
+                )
+
             url = f"{cfg.base_url}/audio/transcriptions"
             headers = {"Authorization": f"Bearer {cfg.api_key}"}
             files = {"file": (filename, audio_bytes, base_mime)}
             data = {"model": cfg.model, "language": language}
+
             try:
                 with httpx.Client(timeout=cfg.timeout_seconds) as client:
-                    resp = client.post(url, headers=headers, files=files, data=data)
-                    resp.raise_for_status()
-                    payload = resp.json()
+                    response = client.post(
+                        url,
+                        headers=headers,
+                        files=files,
+                        data=data,
+                    )
+                    response.raise_for_status()
+                    payload = response.json()
+
                 text = str(payload.get("text", "")).strip()
-                seg = TranscriptSegment(
+                segment = TranscriptSegment(
                     id="stt-whisper-1",
                     text=text or "No speech detected",
                     confidence=0.95,
@@ -149,51 +266,30 @@ class SpeechTranscriptionService:
                     is_final=True,
                     language=language,
                 )
+
                 return {
-                    "text": seg.text,
-                    "segments": [seg.model_dump(mode="json")],
-                    "confidence": seg.confidence,
+                    "text": segment.text,
+                    "segments": [segment.model_dump(mode="json")],
+                    "confidence": segment.confidence,
                     "provider": "openai_whisper",
                     "model_name": cfg.model,
                     "is_fallback": False,
                     "mock_mode": False,
                     "received_bytes": len(audio_bytes),
                 }
-            except Exception as exc:
-                _stt_logger.warning("STT provider failed, engaging mock fallback: %s", type(exc).__name__)
-                fallback_segs = self.fallback_transcriber.transcribe(
-                    audio_bytes,
-                    phrase_index=phrase_index,
-                )
-                text = " ".join(s.text for s in fallback_segs).strip() or "No speech detected"
-                confidence = fallback_segs[0].confidence if fallback_segs else 0.0
-                return {
-                    "text": text,
-                    "segments": [s.model_dump(mode="json") for s in fallback_segs],
-                    "confidence": confidence,
-                    "provider": "mock_fallback",
-                    "model_name": "fake-transcriber-v1",
-                    "is_fallback": True,
-                    "mock_mode": True,
-                    "received_bytes": len(audio_bytes),
-                }
 
-        segments = self.fallback_transcriber.transcribe(
-            audio_bytes,
-            phrase_index=phrase_index,
-        )
-        text = " ".join(s.text for s in segments).strip() or "No speech detected"
-        confidence = segments[0].confidence if segments else 0.0
-        return {
-            "text": text,
-            "segments": [s.model_dump(mode="json") for s in segments],
-            "confidence": confidence,
-            "provider": "mock",
-            "model_name": "fake-transcriber-v1",
-            "is_fallback": cfg.provider == "openai" and not cfg.api_key,
-            "mock_mode": True,
-            "received_bytes": len(audio_bytes),
-        }
+            except Exception as exc:
+                _stt_logger.warning(
+                    "OpenAI STT failed: %s",
+                    type(exc).__name__,
+                )
+                return self._mock_result(
+                    audio_bytes,
+                    phrase_index,
+                    is_fallback=True,
+                )
+
+        raise ValueError(f"Unsupported STT provider: {selected_provider}")
 
 
 stt_service = SpeechTranscriptionService()
