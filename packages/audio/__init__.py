@@ -19,6 +19,16 @@ from packages.audio.buffer import (
     BufferError,
     BufferTelemetry,
 )
+from packages.audio.decoder import (
+    MAX_CONTAINER_BYTES,
+    MAX_DECODED_PCM_BYTES,
+    AudioContainerDecoder,
+    ContainerInfo,
+    DecodedAudioResult,
+    decode_audio_blob,
+    normalize_container_hint,
+    sniff_container_format,
+)
 from packages.audio.device import (
     AudioDeviceAdapter,
     DeviceInfo,
@@ -36,6 +46,7 @@ from packages.audio.stt_bridge import (
 )
 from packages.audio.exceptions import (
     AudioConfigError,
+    AudioDecodeError,
     AudioDeviceError,
     AudioError,
     AudioFrameValidationError,
@@ -127,9 +138,19 @@ __all__ = [
     "LatencyStats",
     "MemoryStats",
     "profile_audio_pipeline",
+    # Container-to-PCM decoder
+    "MAX_CONTAINER_BYTES",
+    "MAX_DECODED_PCM_BYTES",
+    "AudioContainerDecoder",
+    "ContainerInfo",
+    "DecodedAudioResult",
+    "decode_audio_blob",
+    "normalize_container_hint",
+    "sniff_container_format",
     # Error envelope exceptions
     "AudioError",
     "AudioConfigError",
+    "AudioDecodeError",
     "AudioFrameValidationError",
     "AudioSourceError",
     "VADError",

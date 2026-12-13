@@ -169,3 +169,23 @@ class DeviceNotFoundError(AudioDeviceError):
             correlation_id=correlation_id,
             details=details,
         )
+
+
+class AudioDecodeError(AudioError):
+    """Raised when an audio container blob fails validation, size cap, or decoding."""
+
+    def __init__(
+        self,
+        message: str,
+        code: str = "AUDIO_DECODE_ERROR",
+        retryable: bool = False,
+        correlation_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(
+            message_safe_for_user=message,
+            code=code,
+            retryable=retryable,
+            correlation_id=correlation_id,
+            details_redacted=details,
+        )
