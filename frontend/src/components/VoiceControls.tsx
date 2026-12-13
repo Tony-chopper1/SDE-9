@@ -1,6 +1,8 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { RecordingState, MicPermissionState } from '../types/speech';
 import { EventStreamStatus } from '../api_client';
+import { EmeraldVortexOrb, VortexOrbState } from './EmeraldVortexOrb';
+import { PlanStatus } from '../types/workflow';
 
 export interface VoiceControlsProps {
   isRecording: boolean;
@@ -20,6 +22,19 @@ export interface VoiceControlsProps {
 
   // Week 3 Extensions:
   streamStatus?: EventStreamStatus;
+
+  // Week 4 Emerald Vortex HUD Extensions:
+  micAmplitude?: number;
+  workflowStatus?: PlanStatus | null;
+  hasPendingApproval?: boolean;
+  isScreenContextEnabled?: boolean;
+  onSubmitCommand?: (text: string) => void;
+  isSubmittingCommand?: boolean;
+  assistantReply?: string | null;
+  voiceReplyEnabled?: boolean;
+  isSpeaking?: boolean;
+  onToggleVoiceReply?: () => void;
+  onStopSpeaking?: () => void;
 }
 
 export const VoiceControls: React.FC<VoiceControlsProps> = ({
@@ -36,7 +51,20 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
   onStop,
   micPermission = 'prompt',
   streamStatus,
+  micAmplitude = 0,
+  workflowStatus = null,
+  hasPendingApproval = false,
+  isScreenContextEnabled = false,
+  onSubmitCommand,
+  isSubmittingCommand = false,
+  assistantReply = null,
+  voiceReplyEnabled = false,
+  isSpeaking = false,
+  onToggleVoiceReply,
+  onStopSpeaking,
 }) => {
+  const [commandInput, setCommandInput] = useState('');
+
   // Determine effective state: explicit recordingState takes precedence; fallback to boolean props
   const effectiveState: RecordingState =
     recordingState ?? (isRecording ? (isPaused ? 'paused' : 'recording') : 'idle');
@@ -46,6 +74,30 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
   const isIdle = effectiveState === 'idle';
 
   const displayStatus = isCapturing ? 'RECORDING' : isSuspended ? 'PAUSED' : 'STANDBY';
+
+  const isPlanning = workflowStatus === 'PLANNING' || workflowStatus === 'EXECUTING';
+  const isAwaitingApproval = hasPendingApproval || workflowStatus === 'AWAITING_APPROVAL';
+
+  let orbState: VortexOrbState = 'idle';
+  if (errorMessage) {
+    orbState = 'error';
+  } else if (isAwaitingApproval) {
+    orbState = 'awaiting_approval';
+  } else if (isSuspended) {
+    orbState = 'paused';
+  } else if (isPlanning) {
+    orbState = 'planning';
+  } else if (isCapturing) {
+    orbState = 'recording';
+  }
+
+  const handleCommandSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = commandInput.trim();
+    if (!clean || !onSubmitCommand || isSubmittingCommand) return;
+    onSubmitCommand(clean);
+    setCommandInput('');
+  };
 
   return (
     <section className="voice-controls-card" aria-label="Voice Capture Controls">
@@ -106,29 +158,35 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
         </div>
       )}
 
-      {/* Mic Stage with Aura Rings */}
+      {/* Mic Stage with Emerald Vortex Orb Centerpiece */}
       <div className={`mic-stage ${isCapturing ? 'is-recording' : isSuspended ? 'is-paused' : ''}`}>
-        <div className="mic-aura-ring ring-outer" aria-hidden="true" />
-        <div className="mic-aura-ring ring-inner" aria-hidden="true" />
-
-        <button
-          type="button"
-          className={`mic-action-button ${isCapturing ? 'is-active' : isSuspended ? 'is-paused' : ''}`}
-          onClick={isIdle ? onToggleRecording : (isCapturing ? onPause : onResume)}
+        <EmeraldVortexOrb
+          state={orbState}
+          size="lg"
+          amplitude={micAmplitude}
+          interactive={true}
+          onCoreClick={isIdle ? onToggleRecording : (isCapturing ? onPause : onResume)}
           disabled={isLoading}
-          aria-label={
+          coreAriaLabel={
             isIdle
               ? 'Quick Start Voice Recording'
               : isCapturing
-              ? 'Quick Pause Voice Recording'
-              : 'Quick Resume Voice Recording'
+                ? 'Quick Pause Voice Recording'
+                : 'Quick Resume Voice Recording'
           }
-          aria-pressed={isCapturing || isSuspended}
-        >
-          <span className="mic-icon" aria-hidden="true">
-            {isLoading ? '⏳' : isCapturing ? '🎙' : isSuspended ? '⏸' : '🎙'}
-          </span>
-        </button>
+          coreAriaPressed={isCapturing || isSuspended}
+        />
+      </div>
+
+      {/* Live Tactical HUD Pixel Status Chips */}
+      <div className="hud-status-chips" aria-label="Live agent telemetry chips">
+        {isCapturing && <span className="hud-chip chip-emerald">listening</span>}
+        {isScreenContextEnabled && <span className="hud-chip chip-cyan">reading screen</span>}
+        {isPlanning && <span className="hud-chip chip-cyan">planning</span>}
+        {isAwaitingApproval && <span className="hud-chip chip-amber">awaiting approval</span>}
+        {!isCapturing && !isScreenContextEnabled && !isPlanning && !isAwaitingApproval && (
+          <span className="hud-chip chip-neutral">core ready</span>
+        )}
       </div>
 
       {/* Dynamic Status Prompt */}
@@ -158,16 +216,19 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
         className={`waveform-container ${isCapturing ? 'is-active' : isSuspended ? 'is-paused' : ''}`}
         aria-hidden="true"
       >
-        {Array.from({ length: 32 }, (_, i) => (
-          <span
-            key={i}
-            className="waveform-bar"
-            style={{
-              height: `${14 + ((i * 19 + 7) % 32)}px`,
-              animationDelay: `${(i % 16) * 0.06}s`,
-            }}
-          />
-        ))}
+        {Array.from({ length: 32 }, (_, i) => {
+          const ampBoost = isCapturing ? Math.round(micAmplitude * 18) : 0;
+          return (
+            <span
+              key={i}
+              className="waveform-bar"
+              style={{
+                height: `${Math.min(46, 12 + ((i * 19 + 7) % 24) + ampBoost)}px`,
+                animationDelay: `${(i % 16) * 0.06}s`,
+              }}
+            />
+          );
+        })}
       </div>
 
       {/* Action Buttons Row */}
@@ -239,6 +300,57 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
           </div>
         )}
       </div>
+
+      {/* Direct Command Bar & Optional Voice Reply / Barge-In */}
+      {onSubmitCommand && (
+        <form className="studio-command-bar" onSubmit={handleCommandSubmit}>
+          <input
+            type="text"
+            className="studio-command-input"
+            value={commandInput}
+            onChange={(e) => setCommandInput(e.target.value)}
+            placeholder="Ask anything or trigger a pipeline command..."
+            aria-label="Studio command input"
+            disabled={isSubmittingCommand}
+          />
+          <button
+            type="submit"
+            className="studio-command-submit-btn"
+            disabled={!commandInput.trim() || isSubmittingCommand}
+            aria-label="Run pipeline command"
+          >
+            {isSubmittingCommand ? 'Running...' : 'Run'}
+          </button>
+          {onToggleVoiceReply && (
+            <button
+              type="button"
+              className={`studio-barge-btn ${voiceReplyEnabled ? 'is-enabled' : ''} ${
+                isSpeaking ? 'is-speaking' : ''
+              }`}
+              onClick={isSpeaking && onStopSpeaking ? onStopSpeaking : onToggleVoiceReply}
+              aria-label={
+                isSpeaking
+                  ? 'Barge-In: interrupt spoken reply'
+                  : voiceReplyEnabled
+                    ? 'Voice ON: spoken replies enabled'
+                    : 'Voice OFF: spoken replies disabled'
+              }
+              aria-pressed={voiceReplyEnabled}
+              title={isSpeaking ? 'Barge-in: Stop speaking immediately' : 'Toggle SpeechSynthesis replies'}
+            >
+              <span aria-hidden="true">{isSpeaking ? '⏹' : voiceReplyEnabled ? '🔊' : '🔇'}</span>{' '}
+              {isSpeaking ? 'Barge-In' : voiceReplyEnabled ? 'Voice ON' : 'Voice OFF'}
+            </button>
+          )}
+        </form>
+      )}
+
+      {assistantReply && (
+        <div className="studio-assistant-reply" role="status" aria-live="polite">
+          <span className="reply-tag">CO-PILOT:</span>
+          <span className="reply-body">{assistantReply}</span>
+        </div>
+      )}
 
       {/* Error Alert Banner */}
       {errorMessage && (

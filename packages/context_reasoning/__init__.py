@@ -21,6 +21,7 @@ from packages.context_reasoning.models import (
     LLMResponse,
     CaptureConfig,
     ContextBuilderConfig,
+    DesktopAnalysisResult,
 )
 from packages.context_reasoning.exceptions import (
     ContextReasoningError,
@@ -42,7 +43,17 @@ from packages.context_reasoning.prompt_manager import (
 )
 from packages.context_reasoning.mock_reasoning import MockReasoningService
 from packages.context_reasoning.capture_adapter import CaptureAdapter, compute_frame_digest
-from packages.context_reasoning.vision_adapter import BaseVisionAdapter, MockVisionAdapter
+from packages.context_reasoning.vision_adapter import (
+    BaseDesktopVisionProvider,
+    BaseVisionAdapter,
+    MockDesktopVisionProvider,
+    MockVisionAdapter,
+    OllamaVisionProvider,
+    OpenAICompatibleVisionProvider,
+    VisionProviderConfig,
+    build_sanitized_vision_prompt,
+    create_desktop_vision_provider,
+)
 from packages.context_reasoning.context_builder import ContextBuilder, approximate_tokens
 from packages.context_reasoning.llm_adapter import BaseLLMClient, MockLLMClient, LLMAdapter
 from packages.context_reasoning.grounded_reasoner import GroundedReasoner
@@ -88,6 +99,7 @@ __all__ = [
     "LLMResponse",
     "CaptureConfig",
     "ContextBuilderConfig",
+    "DesktopAnalysisResult",
     "WorkflowProposal",
     # Exceptions
     "ContextReasoningError",
@@ -109,6 +121,13 @@ __all__ = [
     "compute_frame_digest",
     "BaseVisionAdapter",
     "MockVisionAdapter",
+    "VisionProviderConfig",
+    "BaseDesktopVisionProvider",
+    "MockDesktopVisionProvider",
+    "OpenAICompatibleVisionProvider",
+    "OllamaVisionProvider",
+    "create_desktop_vision_provider",
+    "build_sanitized_vision_prompt",
     "ContextBuilder",
     "approximate_tokens",
     "BaseLLMClient",

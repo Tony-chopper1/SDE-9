@@ -1,5 +1,10 @@
 import React, { useState, useCallback } from 'react';
-import { TypedVoicebotClient, WindowContextData } from '../api_client';
+import {
+  ContextSubmissionData,
+  TypedVoicebotClient,
+  WindowContextData,
+} from '../api_client';
+import { DesktopContextSnapshot, ExternalWindowInfo } from '../types/desktop';
 
 export interface ContextSourcePanelProps {
   sessionId?: string;
@@ -7,6 +12,10 @@ export interface ContextSourcePanelProps {
   onToggleScreenContext: (enabled: boolean) => void;
   client?: TypedVoicebotClient;
   isOffline?: boolean;
+  liveExternalWindow?: ExternalWindowInfo | null;
+  liveDesktopSnapshot?: DesktopContextSnapshot | null;
+  lastContextAnalysis?: ContextSubmissionData | null;
+  onSyncDesktopContext?: () => Promise<void>;
 }
 
 export const DEFAULT_MOCK_CONTEXT: WindowContextData = {
@@ -22,12 +31,27 @@ export const ContextSourcePanel: React.FC<ContextSourcePanelProps> = ({
   onToggleScreenContext,
   client = new TypedVoicebotClient(),
   isOffline = false,
+  liveExternalWindow = null,
+  liveDesktopSnapshot = null,
+  lastContextAnalysis = null,
+  onSyncDesktopContext,
 }) => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [syncStatus, setSyncStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [syncMessage, setSyncMessage] = useState<string>('');
   const [isMockSync, setIsMockSync] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState<string | null>(null);
+
+  const hasLiveDesktopWindow = Boolean(liveExternalWindow?.available);
+  const displayedAppName = hasLiveDesktopWindow
+    ? liveExternalWindow?.appName || DEFAULT_MOCK_CONTEXT.app_name
+    : DEFAULT_MOCK_CONTEXT.app_name;
+  const displayedWindowTitle = hasLiveDesktopWindow
+    ? liveExternalWindow?.windowTitle || DEFAULT_MOCK_CONTEXT.window_title
+    : DEFAULT_MOCK_CONTEXT.window_title;
+  const displayedAppType = hasLiveDesktopWindow
+    ? liveExternalWindow?.appType || 'other'
+    : DEFAULT_MOCK_CONTEXT.app_type || 'ide';
 
   const handleTestContextSync = useCallback(async () => {
     if (!isScreenContextEnabled) return;
@@ -38,11 +62,26 @@ export const ContextSourcePanel: React.FC<ContextSourcePanelProps> = ({
     setIsMockSync(false);
 
     try {
+      if (onSyncDesktopContext) {
+        await onSyncDesktopContext();
+        setSyncStatus('success');
+        setIsMockSync(isOffline);
+        setSyncMessage('Live desktop context captured (in-memory only) and analyzed.');
+        setLastSyncTime(new Date().toLocaleTimeString());
+        return;
+      }
+
       const response = await client.submitContext({
         session_id: sessionId,
-        application: DEFAULT_MOCK_CONTEXT.app_name,
-        window_title: DEFAULT_MOCK_CONTEXT.window_title,
-        active_window: DEFAULT_MOCK_CONTEXT,
+        application: displayedAppName,
+        window_title: displayedWindowTitle,
+        screenshot_consent_granted: true,
+        active_window: {
+          app_name: displayedAppName,
+          window_title: displayedWindowTitle,
+          app_type: displayedAppType,
+          visible_snippet: hasLiveDesktopWindow ? undefined : DEFAULT_MOCK_CONTEXT.visible_snippet,
+        },
         user_query: 'Current screen query simulation',
       });
 
@@ -86,7 +125,17 @@ export const ContextSourcePanel: React.FC<ContextSourcePanelProps> = ({
     } finally {
       setIsSubmitting(false);
     }
-  }, [client, isOffline, isScreenContextEnabled, sessionId]);
+  }, [
+    client,
+    displayedAppName,
+    displayedAppType,
+    displayedWindowTitle,
+    hasLiveDesktopWindow,
+    isOffline,
+    isScreenContextEnabled,
+    onSyncDesktopContext,
+    sessionId,
+  ]);
 
   return (
     <section className="context-source-panel-card" aria-label="Context & Source Panel">
@@ -129,43 +178,88 @@ export const ContextSourcePanel: React.FC<ContextSourcePanelProps> = ({
           </div>
         </div>
       ) : (
-        /* When ON: Clearly labelled mock context/source information */
+        /* When ON: Live Desktop Capture when running in Electron, else clearly labelled mock context */
         <div className="context-active-view">
-          <div className="context-mock-notice" role="note">
-            <span className="mock-badge" aria-hidden="true">MOCK DEMO</span>
-            <p className="mock-notice-text">
-              Demonstration mode: Simulated application context is active. No actual screen capture or personal data is recorded.
-            </p>
-          </div>
+          {hasLiveDesktopWindow ? (
+            <div className="context-mock-notice" role="note">
+              <span className="feedback-badge" aria-hidden="true">SCREEN CONTEXT ACTIVE</span>
+              <p className="mock-notice-text">
+                Real Windows desktop capture is active for this question (screenshots remain in memory only and are never saved to disk).
+              </p>
+            </div>
+          ) : (
+            <div className="context-mock-notice" role="note">
+              <span className="mock-badge" aria-hidden="true">MOCK DEMO</span>
+              <p className="mock-notice-text">
+                Demonstration mode: Simulated application context is active. No actual screen capture or personal data is recorded.
+              </p>
+            </div>
+          )}
 
           <div className="context-metadata-grid">
             <div className="context-meta-row">
               <span className="context-key">Active Application:</span>
-              <span className="context-val">{DEFAULT_MOCK_CONTEXT.app_name}</span>
+              <span className="context-val">{displayedAppName}</span>
             </div>
             <div className="context-meta-row">
               <span className="context-key">Window Title:</span>
-              <span className="context-val">{DEFAULT_MOCK_CONTEXT.window_title}</span>
+              <span className="context-val">{displayedWindowTitle}</span>
             </div>
             <div className="context-meta-row">
               <span className="context-key">Application Type:</span>
-              <span className="context-val">{DEFAULT_MOCK_CONTEXT.app_type?.toUpperCase()}</span>
+              <span className="context-val">{displayedAppType.toUpperCase()}</span>
             </div>
+            {liveDesktopSnapshot?.screenshot && (
+              <div className="context-meta-row">
+                <span className="context-key">Memory Frame:</span>
+                <span className="context-val">
+                  {liveDesktopSnapshot.screenshot.width}x{liveDesktopSnapshot.screenshot.height} JPEG (
+                  {Math.round(liveDesktopSnapshot.screenshot.byteLength / 1024)} KB, 0 saved to disk)
+                </span>
+              </div>
+            )}
           </div>
 
-          <div className="context-snippet-box">
-            <span className="snippet-label">Simulated Editor Snippet:</span>
-            <pre className="snippet-code" tabIndex={0} aria-label="Visible code snippet">
-              <code>{DEFAULT_MOCK_CONTEXT.visible_snippet}</code>
-            </pre>
-          </div>
+          {!hasLiveDesktopWindow ? (
+            <div className="context-snippet-box">
+              <span className="snippet-label">Simulated Editor Snippet:</span>
+              <pre className="snippet-code" tabIndex={0} aria-label="Visible code snippet">
+                <code>{DEFAULT_MOCK_CONTEXT.visible_snippet}</code>
+              </pre>
+            </div>
+          ) : (
+            lastContextAnalysis && (
+              <div className="context-snippet-box">
+                <span className="snippet-label">
+                  Grounded Analysis ({lastContextAnalysis.provider || 'vision'}):
+                </span>
+                <pre className="snippet-code" tabIndex={0} aria-label="Latest desktop analysis">
+                  <code>
+                    {[
+                      lastContextAnalysis.detected_issue
+                        ? `Issue: ${lastContextAnalysis.detected_issue}`
+                        : null,
+                      lastContextAnalysis.explanation || lastContextAnalysis.screen_understanding,
+                      lastContextAnalysis.suggested_solution
+                        ? `Suggested Fix: ${lastContextAnalysis.suggested_solution}`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join('\n')}
+                  </code>
+                </pre>
+              </div>
+            )
+          )}
 
           {/* Contributing Context Sources */}
           <div className="context-sources-list" aria-label="Context Sources">
             <span className="sources-heading">Contributing Sources:</span>
             <div className="sources-tags-row">
               <span className="source-tag">🎙️ Audio VAD Engine</span>
-              <span className="source-tag">💻 Mock Window Sensor</span>
+              <span className="source-tag">
+                💻 {hasLiveDesktopWindow ? 'Windows Desktop Sensor' : 'Mock Window Sensor'}
+              </span>
               <span className="source-tag">💬 Session History Turns</span>
             </div>
           </div>

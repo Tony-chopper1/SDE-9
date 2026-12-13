@@ -40,6 +40,48 @@ export interface WorkflowStep {
   started_at?: number;
   completed_at?: number;
   execution_logs?: string[];
+  idempotency_key?: string;
+}
+
+export interface AuditTrailEntry {
+  step_id?: string | null;
+  decision: string;
+  reason?: string | null;
+  timestamp: number;
+  request_id?: string | null;
+  plan_id?: string | null;
+}
+
+export interface StepAuditTrailEntry {
+  step_id: string;
+  plan_id: string;
+  tool_name: string;
+  event_type: string;
+  status: string;
+  reason?: string | null;
+  duration_ms?: number | null;
+  idempotency_key?: string | null;
+  step_index?: number | null;
+  timestamp: number;
+}
+
+export interface WorkflowCheckpointEntry {
+  checkpoint_id: string;
+  step_index: number;
+  completed_step_ids: string[];
+  plan_status: string;
+  agent_state: string;
+  created_at: number;
+  metadata?: Record<string, unknown>;
+}
+
+export interface WorkflowAuditSummary {
+  plan_id: string;
+  session_id: string;
+  status: string;
+  decision_audit_trail: AuditTrailEntry[];
+  step_audit_trail: StepAuditTrailEntry[];
+  checkpoints: WorkflowCheckpointEntry[];
 }
 
 export interface ActionPlan {
@@ -56,6 +98,8 @@ export interface ActionPlan {
   rejected_at?: number;
   rejection_reason?: string;
   execution_logs?: string[];
+  audit_trail?: AuditTrailEntry[];
+  step_audit_trail?: StepAuditTrailEntry[];
 }
 
 export interface WorkflowStepUpdatePayload {
