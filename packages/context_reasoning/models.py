@@ -523,6 +523,14 @@ class LLMResponse(BaseModel):
     raw_json: Optional[Dict[str, Any]] = Field(default=None, description="Parsed JSON dictionary if output is JSON.")
     structured_data: Optional[Any] = Field(default=None, description="Validated Pydantic model instance if structured output requested.")
     model_name: str = Field(default="mock-llm-v1", description="Identifier of the model that generated the response.")
+    provider_used: Optional[str] = Field(
+        default=None,
+        description="Routing provider used ('local_ollama', 'cloud_api', 'offline_fallback_local', or 'mock').",
+    )
+    route_reason: Optional[str] = Field(
+        default=None,
+        description="Reason explaining how the provider and model route were selected.",
+    )
     latency_ms: float = Field(default=0.0, ge=0.0, description="Inference latency in milliseconds.")
     retries_used: int = Field(default=0, ge=0, description="Number of retry attempts required.")
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Arbitrary metadata from LLM invocation.")
@@ -549,6 +557,60 @@ class ContextBuilderConfig(BaseModel):
     stale_threshold_seconds: float = Field(default=300.0, gt=0.0, description="TTL in seconds after which general context items are considered stale.")
     screen_stale_seconds: float = Field(default=60.0, gt=0.0, description="TTL in seconds after which screen frames are considered stale.")
     relevance_threshold: float = Field(default=0.05, ge=0.0, le=1.0, description="Minimum relevance score for context inclusion.")
+
+
+class ScreenAnnotation(BaseModel):
+    """Normalized visual overlay annotation in 0..1000 screen coordinate space."""
+    model_config = ConfigDict(extra="ignore")
+
+    kind: Literal["circle", "box", "arrow", "line"] = Field(
+        default="box",
+        description="Annotation shape type ('circle', 'box', 'arrow', or 'line').",
+    )
+    x: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Normalized horizontal coordinate (0..1000).",
+    )
+    y: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Normalized vertical coordinate (0..1000).",
+    )
+    width: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Normalized region width (0..1000).",
+    )
+    height: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Normalized region height (0..1000).",
+    )
+    from_x: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1000.0,
+        description="Optional normalized origin X coordinate (0..1000) for arrow/line annotations.",
+    )
+    from_y: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1000.0,
+        description="Optional normalized origin Y coordinate (0..1000) for arrow/line annotations.",
+    )
+    label: Optional[str] = Field(
+        default=None,
+        description="Optional short human-readable label for the annotation.",
+    )
+    color: Optional[str] = Field(
+        default=None,
+        description="Optional CSS/hex color hint for rendering.",
+    )
 
 
 class DesktopAnalysisResult(BaseModel):
@@ -579,6 +641,10 @@ class DesktopAnalysisResult(BaseModel):
         default_factory=list,
         description="Advisory list of suggested actions for future Phase 5 approval.",
     )
+    annotations: List[ScreenAnnotation] = Field(
+        default_factory=list,
+        description="Optional normalized 0..1000 screen annotations.",
+    )
     confidence: float = Field(
         default=0.85,
         ge=0.0,
@@ -595,11 +661,19 @@ class DesktopAnalysisResult(BaseModel):
     )
     provider: str = Field(
         default="mock",
-        description="Vision reasoning provider used ('openai_compatible', 'ollama', 'mock', or 'mock_fallback').",
+        description="Vision reasoning provider used ('openai_compatible', 'gemini', 'ollama', 'ollama_fallback', 'mock', or 'mock_fallback').",
     )
     model_name: str = Field(
         default="mock-vision-v1",
         description="Underlying vision/LLM model identifier.",
+    )
+    provider_used: Optional[str] = Field(
+        default=None,
+        description="Canonical hybrid routing provider ('local_ollama', 'cloud_api', 'offline_fallback_local', or 'mock').",
+    )
+    route_reason: Optional[str] = Field(
+        default=None,
+        description="Reason explaining how the vision provider route was selected.",
     )
     prompt_injection_detected: bool = Field(
         default=False,
@@ -623,5 +697,6 @@ __all__ = [
     "LLMResponse",
     "CaptureConfig",
     "ContextBuilderConfig",
+    "ScreenAnnotation",
     "DesktopAnalysisResult",
 ]
