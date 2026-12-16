@@ -5,6 +5,13 @@ from packages.speech_to_text.models import (
     TranscriptSegment,
 )
 from packages.speech_to_text.fake_transcriber import FakeTranscriberService
+from packages.speech_to_text.local_whisper import (
+    LocalOpenWhisperTranscriber,
+    LocalWhisperConfig,
+    calibrate_whisper_confidence,
+    create_transcriber_service,
+    decode_audio_to_pcm_in_memory,
+)
 from packages.speech_to_text.accumulator import SegmentAccumulator
 from packages.speech_to_text.preprocessor import (
     AudioPreprocessError,
@@ -39,6 +46,11 @@ __all__ = [
     "AccumulatedUtterance",
     "TranscriptEvent",
     "FakeTranscriberService",
+    "LocalOpenWhisperTranscriber",
+    "LocalWhisperConfig",
+    "create_transcriber_service",
+    "decode_audio_to_pcm_in_memory",
+    "calibrate_whisper_confidence",
     "SegmentAccumulator",
     "AudioPreprocessor",
     "AudioPreprocessError",

@@ -19,6 +19,16 @@ from packages.audio.buffer import (
     BufferError,
     BufferTelemetry,
 )
+from packages.audio.decoder import (
+    MAX_CONTAINER_BYTES,
+    MAX_DECODED_PCM_BYTES,
+    AudioContainerDecoder,
+    ContainerInfo,
+    DecodedAudioResult,
+    decode_audio_blob,
+    normalize_container_hint,
+    sniff_container_format,
+)
 from packages.audio.device import (
     AudioDeviceAdapter,
     DeviceInfo,
@@ -36,6 +46,7 @@ from packages.audio.stt_bridge import (
 )
 from packages.audio.exceptions import (
     AudioConfigError,
+    AudioDecodeError,
     AudioDeviceError,
     AudioError,
     AudioFrameValidationError,
@@ -78,6 +89,16 @@ from packages.audio.vad import (
     MockVAD,
     SimpleVADDetector,
 )
+from packages.audio.vad_calibration import (
+    BargeInDecision,
+    BargeInDetector,
+    CalibratedSpeechVAD,
+    ClipGateResult,
+    FrameAcousticMetrics,
+    VADConfig,
+    analyze_frame_acoustics,
+    gate_audio_clip,
+)
 
 __all__ = [
     # Team starter interfaces
@@ -99,6 +120,15 @@ __all__ = [
     "BaseVAD",
     "MockVAD",
     "EnergyVAD",
+    # Calibrated Speech/Transient VAD & Shared Config
+    "VADConfig",
+    "FrameAcousticMetrics",
+    "analyze_frame_acoustics",
+    "CalibratedSpeechVAD",
+    "BargeInDecision",
+    "BargeInDetector",
+    "ClipGateResult",
+    "gate_audio_clip",
     # Device management (Week 2 D8-9)
     "PermissionState",
     "DeviceInfo",
@@ -127,9 +157,19 @@ __all__ = [
     "LatencyStats",
     "MemoryStats",
     "profile_audio_pipeline",
+    # Container-to-PCM decoder
+    "MAX_CONTAINER_BYTES",
+    "MAX_DECODED_PCM_BYTES",
+    "AudioContainerDecoder",
+    "ContainerInfo",
+    "DecodedAudioResult",
+    "decode_audio_blob",
+    "normalize_container_hint",
+    "sniff_container_format",
     # Error envelope exceptions
     "AudioError",
     "AudioConfigError",
+    "AudioDecodeError",
     "AudioFrameValidationError",
     "AudioSourceError",
     "VADError",

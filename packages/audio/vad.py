@@ -158,6 +158,16 @@ class EnergyVAD(BaseVAD):
         self._hangover_counter = 0
         self._total_frames = 0
 
+    @classmethod
+    def from_config(cls, config: Any) -> "EnergyVAD":
+        """Create an EnergyVAD instance from a shared VADConfig."""
+        return cls(
+            threshold_db=float(getattr(config, "speech_threshold_db", -42.0)),
+            hangover_frames=int(getattr(config, "hangover_frames", 3)),
+            trigger_frames=int(getattr(config, "trigger_frames", 2)),
+            min_speech_duration_ms=float(getattr(config, "min_speech_duration_ms", 0.0)),
+        )
+
     def reset(self) -> None:
         """Reset internal temporal smoothing state."""
         self._is_in_speech = False

@@ -8,6 +8,7 @@ checkpoint store, approval manager, and harmless tool executor.
 
 from __future__ import annotations
 
+import math
 import uuid
 from typing import Any, Callable, Collection, Dict, List, Optional
 
@@ -17,16 +18,22 @@ from packages.agentic_workflow.approval import ApprovalManager
 from packages.agentic_workflow.checkpoint import CheckpointStore
 from packages.agentic_workflow.mock_executor import MockToolExecutor
 from packages.agentic_workflow.models import (
+    ActionCategory,
     AgentState,
     ApprovalRequest,
+    ClarificationOption,
+    ClarificationRequest,
     PermissionScope,
     PlanStatus,
     SafetyLevel,
     WorkflowPlan,
     WorkflowStep,
+    highest_safety_level,
 )
-from packages.agentic_workflow.registry import ToolRegistry
+from packages.agentic_workflow.policy import POLICY_MATRIX, requires_human_approval
+from packages.agentic_workflow.registry import ToolParameterError, ToolRegistry
 from packages.agentic_workflow.state_machine import AgentStateMachine
+from packages.agentic_workflow.validator import PlanValidator, PolicyViolationError
 
 
 class ReasoningBridgeResult(BaseModel):
@@ -39,11 +46,13 @@ class ReasoningBridgeResult(BaseModel):
     tool_name: Optional[str] = None
     permission_granted: bool = False
     approval_required: bool = False
+    clarification_required: bool = False
     plan_created: bool = False
     executed: bool = False
     status: str = "not_required"
     plan: Optional[WorkflowPlan] = None
     approval_request: Optional[ApprovalRequest] = None
+    clarification_request: Optional[ClarificationRequest] = None
     error: Optional[str] = None
     steps_summary: List[Dict[str, Any]] = Field(default_factory=list)
 
@@ -112,14 +121,38 @@ class ReasoningWorkflowBridge:
         Returns:
             A :class:`ReasoningBridgeResult` summarizing workflow & approval state.
         """
-        intent = getattr(reasoning_result, "intent", "UNKNOWN")
+        intent = str(getattr(reasoning_result, "intent", "UNKNOWN") or "UNKNOWN")
         requires_tool = bool(getattr(reasoning_result, "requires_tool", False))
-        tool_name = getattr(reasoning_result, "planned_tool_name", None)
-        tool_params = getattr(reasoning_result, "tool_parameters", None) or {}
+        raw_tool_name = getattr(reasoning_result, "planned_tool_name", None)
+        raw_tool_params = getattr(reasoning_result, "tool_parameters", None)
         direct_response = getattr(reasoning_result, "direct_response", None)
-        confidence = float(getattr(reasoning_result, "confidence", 1.0))
+        raw_confidence = getattr(reasoning_result, "confidence", 1.0)
 
-        if not requires_tool or not tool_name:
+        try:
+            confidence = float(1.0 if raw_confidence is None else raw_confidence)
+        except (TypeError, ValueError):
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent=intent,
+                requires_tool=requires_tool,
+                direct_response=direct_response,
+                tool_name=raw_tool_name if isinstance(raw_tool_name, str) else None,
+                status="invalid_parameters",
+                error="Malformed reasoning confidence value.",
+            )
+
+        if math.isnan(confidence) or math.isinf(confidence):
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent=intent,
+                requires_tool=requires_tool,
+                direct_response=direct_response,
+                tool_name=raw_tool_name if isinstance(raw_tool_name, str) else None,
+                status="invalid_parameters",
+                error="Invalid non-finite reasoning confidence value.",
+            )
+
+        if not requires_tool or not raw_tool_name:
             return ReasoningBridgeResult(
                 session_id=session_id,
                 intent=intent,
@@ -127,6 +160,17 @@ class ReasoningWorkflowBridge:
                 direct_response=direct_response,
                 status="not_required",
             )
+
+        if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent=intent,
+                requires_tool=True,
+                direct_response=direct_response,
+                status="invalid_parameters",
+                error="Malformed planned_tool_name; expected a non-empty string.",
+            )
+        tool_name = raw_tool_name.strip()
 
         if confidence < self.min_confidence:
             return ReasoningBridgeResult(
@@ -155,14 +199,19 @@ class ReasoningWorkflowBridge:
             )
 
         spec = self.registry.get_spec(tool_name)
-        safety_level = spec.safety_level
-        requires_human_approval = safety_level in (SafetyLevel.C, SafetyLevel.D)
+        policy_entry = POLICY_MATRIX.get(tool_name)
+        safety_level = (
+            highest_safety_level([spec.safety_level, policy_entry.safety_level])
+            if policy_entry is not None
+            else spec.safety_level
+        )
+        requires_human = requires_human_approval(safety_level)
 
         scopes = set(granted_scopes) if granted_scopes is not None else {PermissionScope.READ_ONLY}
         has_scope = self.registry.check_permission(tool_name, scopes)
 
         # Low-risk actions without caller permission OR strict mode blocks upfront
-        if not has_scope and (strict_scope_gate or not requires_human_approval):
+        if not has_scope and (strict_scope_gate or not requires_human):
             return ReasoningBridgeResult(
                 session_id=session_id,
                 intent=intent,
@@ -170,7 +219,7 @@ class ReasoningWorkflowBridge:
                 direct_response=direct_response,
                 tool_name=tool_name,
                 permission_granted=False,
-                approval_required=requires_human_approval,
+                approval_required=requires_human,
                 status="permission_denied",
                 error=(
                     f"Permission denied for tool '{tool_name}'; required scope "
@@ -178,10 +227,27 @@ class ReasoningWorkflowBridge:
                 ),
             )
 
-        # Normalize parameters for mock file.search / calc.evaluate when coming from reasoning
-        normalized_params = dict(tool_params)
-        if tool_name == "file.search" and "query" in normalized_params and "pattern" not in normalized_params:
-            normalized_params["pattern"] = str(normalized_params.pop("query"))
+        # Normalize and strictly validate LLM tool_parameters before WorkflowPlan creation
+        try:
+            normalized_params = self.registry.normalize_and_validate_parameters(
+                tool_name=tool_name,
+                raw_parameters=raw_tool_params,
+                strip_extra=True,
+            )
+        except ToolParameterError as exc:
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent=intent,
+                requires_tool=True,
+                direct_response=direct_response,
+                tool_name=tool_name,
+                permission_granted=has_scope,
+                approval_required=requires_human,
+                plan_created=False,
+                executed=False,
+                status="invalid_parameters",
+                error=str(exc),
+            )
 
         step = WorkflowStep(
             id=f"step-{uuid.uuid4().hex[:8]}",
@@ -191,12 +257,69 @@ class ReasoningWorkflowBridge:
             parameters=normalized_params,
             safety_level=safety_level,
             is_idempotent=spec.is_idempotent,
+            action_category=(
+                policy_entry.action_category
+                if policy_entry is not None
+                else ActionCategory.GENERAL
+            ),
         )
         if spec.is_idempotent:
             step.idempotency_key = MockToolExecutor.compute_idempotency_key(
                 tool_name=tool_name,
                 parameters=normalized_params,
                 step_id=step.id,
+            )
+
+        clarification_req: Optional[ClarificationRequest] = None
+        needs_clarification = bool(
+            getattr(reasoning_result, "needs_clarification", False)
+            or intent == "AMBIGUOUS_TARGET"
+        )
+        if needs_clarification:
+            raw_opts = getattr(reasoning_result, "clarification_options", None) or []
+            options: List[ClarificationOption] = []
+            for idx, opt in enumerate(raw_opts):
+                if isinstance(opt, ClarificationOption):
+                    options.append(opt)
+                elif isinstance(opt, dict):
+                    options.append(ClarificationOption.model_validate(opt))
+                else:
+                    options.append(
+                        ClarificationOption(
+                            option_id=f"opt-{idx + 1}",
+                            label=str(opt),
+                        )
+                    )
+            if not options:
+                target_label = (
+                    normalized_params.get("app_name")
+                    or normalized_params.get("path")
+                    or tool_name
+                )
+                options = [
+                    ClarificationOption(
+                        option_id="existing_window",
+                        label=f"Use already-open {target_label} window",
+                        target_mode="existing_window",
+                    ),
+                    ClarificationOption(
+                        option_id="new_instance",
+                        label=f"Open a new {target_label} instance",
+                        target_mode="new_instance",
+                    ),
+                ]
+            clarification_req = ClarificationRequest(
+                session_id=session_id,
+                question=str(
+                    getattr(reasoning_result, "clarification_question", None)
+                    or f"Multiple targets detected for {tool_name}. How should I proceed?"
+                ),
+                ambiguous_target=str(
+                    normalized_params.get("app_name")
+                    or normalized_params.get("path")
+                    or tool_name
+                ),
+                options=options,
             )
 
         fsm = state_machine or AgentStateMachine(
@@ -215,7 +338,29 @@ class ReasoningWorkflowBridge:
             steps=[step],
             approval_manager=self.approval_manager,
             approval_ttl_seconds=ttl_seconds or self.default_ttl_seconds,
+            clarification_request=clarification_req,
         )
+
+        if plan.requires_clarification:
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent=intent,
+                requires_tool=True,
+                direct_response=direct_response,
+                tool_name=tool_name,
+                permission_granted=has_scope,
+                approval_required=plan.requires_approval,
+                clarification_required=True,
+                plan_created=True,
+                executed=False,
+                status="awaiting_clarification",
+                plan=plan,
+                clarification_request=plan.clarification_request,
+                steps_summary=[
+                    {"id": s.id, "tool_name": s.tool_name, "status": s.status}
+                    for s in plan.steps
+                ],
+            )
 
         approval_req = self.approval_manager.get_request_for_plan(plan.plan_id)
 
@@ -299,6 +444,7 @@ class ReasoningWorkflowBridge:
         auto_execute: bool = True,
         ttl_seconds: Optional[float] = None,
         state_machine: Optional[AgentStateMachine] = None,
+        clarification_request: Optional[ClarificationRequest] = None,
     ) -> ReasoningBridgeResult:
         """Schedule an explicit multi-step workflow proposal under policy & approval gates."""
         for step in steps:
@@ -311,6 +457,43 @@ class ReasoningWorkflowBridge:
                     permission_granted=False,
                     status="tool_not_registered",
                     error=f"Tool '{step.tool_name}' is not registered in the allow-list.",
+                )
+
+        try:
+            PlanValidator.validate_policy(steps, registry=self.registry)
+        except PolicyViolationError as exc:
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent="MULTI_STEP_WORKFLOW",
+                requires_tool=True,
+                tool_name=exc.tool_name,
+                permission_granted=False,
+                plan_created=False,
+                executed=False,
+                status="policy_violation",
+                error=str(exc),
+            )
+
+        for step in steps:
+            if step.action_category is None and step.tool_name in POLICY_MATRIX:
+                step.action_category = POLICY_MATRIX[step.tool_name].action_category
+            try:
+                step.parameters = self.registry.normalize_and_validate_parameters(
+                    tool_name=step.tool_name,
+                    raw_parameters=step.parameters,
+                    strip_extra=True,
+                )
+            except ToolParameterError as exc:
+                return ReasoningBridgeResult(
+                    session_id=session_id,
+                    intent="MULTI_STEP_WORKFLOW",
+                    requires_tool=True,
+                    tool_name=step.tool_name,
+                    permission_granted=False,
+                    plan_created=False,
+                    executed=False,
+                    status="invalid_parameters",
+                    error=str(exc),
                 )
 
         scopes = set(granted_scopes) if granted_scopes is not None else {PermissionScope.READ_ONLY}
@@ -329,7 +512,27 @@ class ReasoningWorkflowBridge:
             steps=steps,
             approval_manager=self.approval_manager,
             approval_ttl_seconds=ttl_seconds or self.default_ttl_seconds,
+            clarification_request=clarification_request,
         )
+        if plan.requires_clarification:
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent="MULTI_STEP_WORKFLOW",
+                requires_tool=True,
+                tool_name=steps[0].tool_name if steps else None,
+                permission_granted=False,
+                approval_required=plan.requires_approval,
+                clarification_required=True,
+                plan_created=True,
+                executed=False,
+                status="awaiting_clarification",
+                plan=plan,
+                clarification_request=plan.clarification_request,
+                steps_summary=[
+                    {"id": s.id, "tool_name": s.tool_name, "status": s.status}
+                    for s in plan.steps
+                ],
+            )
         approval_req = self.approval_manager.get_request_for_plan(plan.plan_id)
 
         if plan.requires_approval:
