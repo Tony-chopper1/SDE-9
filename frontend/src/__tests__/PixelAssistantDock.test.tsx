@@ -35,11 +35,11 @@ describe('PixelAssistantDock Component', () => {
     render(<PixelAssistantDock {...baseProps} />);
 
     expect(screen.getByRole('toolbar', { name: 'Pixel Assistant Dock' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Start microphone capture' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Enable spoken voice replies' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Mic: Start microphone capture' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Speaker: Enable spoken voice replies' })).toBeTruthy();
 
     const screenSwitch = screen.getByRole('switch', {
-      name: 'Toggle Mini-HUD Screen Context (currently OFF, Alt+C)',
+      name: 'Screen OFF: Toggle Mini-HUD Screen Context (currently OFF, Alt+C)',
     });
     expect(screenSwitch.getAttribute('aria-checked')).toBe('false');
 
@@ -48,7 +48,7 @@ describe('PixelAssistantDock Component', () => {
     expect(baseProps.onReadAloud).toHaveBeenCalledTimes(1);
   });
 
-  it('handles Mic, Speaker/Barge-In, Screen Context toggle, and Collapse callbacks', () => {
+  it('handles Mic, Speaker/Barge-In, Screen Context toggle, and Collapse callbacks while preserving label-in-name', () => {
     const onToggleMic = vi.fn();
     const onToggleVoiceReply = vi.fn();
     const onStopSpeaking = vi.fn();
@@ -66,10 +66,10 @@ describe('PixelAssistantDock Component', () => {
       />
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Start microphone capture' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mic: Start microphone capture' }));
     expect(onToggleMic).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Enable spoken voice replies' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Speaker: Enable spoken voice replies' }));
     expect(onToggleVoiceReply).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('switch'));
@@ -81,6 +81,27 @@ describe('PixelAssistantDock Component', () => {
     rerender(
       <PixelAssistantDock
         {...baseProps}
+        recordingState="recording"
+        voiceReplyEnabled={true}
+        isSpeaking={false}
+        ttsProvider="kokoro"
+        isScreenContextEnabled={true}
+        onStopSpeaking={onStopSpeaking}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: 'Listening: Pause or stop microphone capture' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Neural: Disable spoken voice replies' })).toBeTruthy();
+    expect(
+      screen.getByRole('switch', {
+        name: 'Screen ON: Toggle Mini-HUD Screen Context (currently ON, Alt+C)',
+      })
+    ).toBeTruthy();
+
+    rerender(
+      <PixelAssistantDock
+        {...baseProps}
+        recordingState="paused"
         voiceReplyEnabled={true}
         isSpeaking={true}
         ttsProvider="kokoro"
@@ -88,6 +109,7 @@ describe('PixelAssistantDock Component', () => {
       />
     );
 
+    expect(screen.getByRole('button', { name: 'Paused: Resume microphone capture' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Interrupt assistant voice reply (Barge-In)' }));
     expect(onStopSpeaking).toHaveBeenCalledTimes(1);
   });

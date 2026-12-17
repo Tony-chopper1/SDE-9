@@ -72,17 +72,28 @@ export const PixelAssistantDock: React.FC<PixelAssistantDockProps> = ({
   const isPaused = recordingState === 'paused';
   const clampedAmp = Math.max(0, Math.min(1, micAmplitude));
 
+  const micVisibleLabel = isCapturing ? 'Listening' : isPaused ? 'Paused' : 'Mic';
   const micAriaLabel = isCapturing
-    ? 'Pause or stop microphone capture'
+    ? 'Listening: Pause or stop microphone capture'
     : isPaused
-      ? 'Resume microphone capture'
-      : 'Start microphone capture';
+      ? 'Paused: Resume microphone capture'
+      : 'Mic: Start microphone capture';
 
+  const speakerVisibleLabel = isSpeaking
+    ? 'Barge-In'
+    : voiceReplyEnabled && ttsProvider === 'kokoro'
+      ? 'Neural'
+      : 'Speaker';
   const speakerAriaLabel = isSpeaking
     ? 'Interrupt assistant voice reply (Barge-In)'
     : voiceReplyEnabled
-      ? 'Disable spoken voice replies'
-      : 'Enable spoken voice replies';
+      ? `${speakerVisibleLabel}: Disable spoken voice replies`
+      : 'Speaker: Enable spoken voice replies';
+
+  const screenVisibleLabel = isScreenContextEnabled ? 'Screen ON' : 'Screen';
+  const screenAriaLabel = isScreenContextEnabled
+    ? 'Screen ON: Toggle Mini-HUD Screen Context (currently ON, Alt+C)'
+    : 'Screen OFF: Toggle Mini-HUD Screen Context (currently OFF, Alt+C)';
 
   const handleSpeakerClick = () => {
     if (isSpeaking && onStopSpeaking) {
@@ -174,7 +185,7 @@ export const PixelAssistantDock: React.FC<PixelAssistantDockProps> = ({
             <line x1="12" y1="19" x2="12" y2="22" />
           </svg>
           <span className="pixel-dock-btn-label">
-            {isCapturing ? 'Listening' : isPaused ? 'Paused' : 'Mic'}
+            {micVisibleLabel}
           </span>
         </button>
 
@@ -213,7 +224,7 @@ export const PixelAssistantDock: React.FC<PixelAssistantDockProps> = ({
             )}
           </svg>
           <span className="pixel-dock-btn-label">
-            {isSpeaking ? 'Barge-In' : voiceReplyEnabled && ttsProvider === 'kokoro' ? 'Neural' : 'Speaker'}
+            {speakerVisibleLabel}
           </span>
         </button>
 
@@ -225,7 +236,7 @@ export const PixelAssistantDock: React.FC<PixelAssistantDockProps> = ({
             aria-checked={isScreenContextEnabled}
             className={`pixel-dock-btn dock-screen-reader ${isScreenContextEnabled ? 'is-active' : ''}`}
             onClick={onToggleScreenContext}
-            aria-label={`Toggle Mini-HUD Screen Context (currently ${isScreenContextEnabled ? 'ON' : 'OFF'}, Alt+C)`}
+            aria-label={screenAriaLabel}
             title="Toggle opt-in Screen Context extraction (Alt+C)"
           >
             <svg
@@ -242,7 +253,7 @@ export const PixelAssistantDock: React.FC<PixelAssistantDockProps> = ({
               <path d="M12 17v4" />
             </svg>
             <span className="pixel-dock-btn-label">
-              {isScreenContextEnabled ? 'Screen ON' : 'Screen'}
+              {screenVisibleLabel}
             </span>
           </button>
 
