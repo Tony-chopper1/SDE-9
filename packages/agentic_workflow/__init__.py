@@ -27,11 +27,14 @@ from packages.agentic_workflow.mock_executor import (
     ToolExecutionTimeoutError,
 )
 from packages.agentic_workflow.models import (
+    ActionCategory,
     ActionPlan,
     AgentState,
     ApprovalRequest,
     ApprovalStatus,
     AuditEvent,
+    ClarificationOption,
+    ClarificationRequest,
     PermissionScope,
     PlanStatus,
     SafetyLevel,
@@ -81,6 +84,9 @@ from packages.agentic_workflow.validator import (
 
 __all__ = [
     # Models & Enums
+    "ActionCategory",
+    "ClarificationOption",
+    "ClarificationRequest",
     "SafetyLevel",
     "AgentState",
     "PermissionScope",

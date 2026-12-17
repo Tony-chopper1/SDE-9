@@ -113,6 +113,163 @@ class ToolRegistry:
                 description="Safely evaluates basic arithmetic expressions.",
             )
         )
+        # Desktop / UI Automation & 3rd-party App Targeting
+        self.register(
+            ToolSpec(
+                name="desktop.focus_app",
+                permission_scope=PermissionScope.WORKSPACE_WRITE,
+                is_idempotent=True,
+                safety_level=SafetyLevel.B,
+                required_parameters={"app_name": str},
+                optional_parameters={"window_title": str, "target_mode": str},
+                description="Focuses an open desktop or third-party application window.",
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="desktop.launch_app",
+                permission_scope=PermissionScope.WORKSPACE_WRITE,
+                is_idempotent=False,
+                safety_level=SafetyLevel.B,
+                required_parameters={"app_name": str},
+                optional_parameters={"arguments": list, "new_instance": bool},
+                description="Launches a desktop or third-party application.",
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="desktop.open_url",
+                permission_scope=PermissionScope.WORKSPACE_WRITE,
+                is_idempotent=True,
+                safety_level=SafetyLevel.B,
+                required_parameters={"url": str},
+                optional_parameters={"app_name": str, "new_tab": bool},
+                description="Opens an http/https URL in a browser or target app.",
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="desktop.type_text",
+                permission_scope=PermissionScope.WORKSPACE_WRITE,
+                is_idempotent=False,
+                safety_level=SafetyLevel.B,
+                required_parameters={"text": str},
+                optional_parameters={"app_name": str, "press_enter": bool},
+                description="Types text into the focused or targeted application window.",
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="desktop.hotkey",
+                permission_scope=PermissionScope.WORKSPACE_WRITE,
+                is_idempotent=False,
+                safety_level=SafetyLevel.B,
+                required_parameters={"keys": list},
+                optional_parameters={"app_name": str},
+                description="Sends a keyboard shortcut chord to the focused or targeted app.",
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="desktop.wait",
+                permission_scope=PermissionScope.READ_ONLY,
+                is_idempotent=True,
+                safety_level=SafetyLevel.A,
+                required_parameters={"seconds": float},
+                optional_parameters={"reason": str},
+                description="Waits for a bounded duration between UI automation steps.",
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="media.control",
+                permission_scope=PermissionScope.WORKSPACE_WRITE,
+                is_idempotent=True,
+                safety_level=SafetyLevel.B,
+                required_parameters={"action": str},
+                optional_parameters={"level": int, "app_name": str},
+                description="Controls media playback and system/app volume.",
+            )
+        )
+        # Universal File & Folder Actions
+        self.register(
+            ToolSpec(
+                name="file.open",
+                permission_scope=PermissionScope.READ_ONLY,
+                is_idempotent=True,
+                safety_level=SafetyLevel.A,
+                required_parameters={"path": str},
+                optional_parameters={"app_name": str},
+                description="Opens or reads a file or folder.",
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="file.create",
+                permission_scope=PermissionScope.WORKSPACE_WRITE,
+                is_idempotent=False,
+                safety_level=SafetyLevel.B,
+                required_parameters={"path": str},
+                optional_parameters={"kind": str, "content": str},
+                description="Creates a new file or folder in the workspace.",
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="file.write",
+                permission_scope=PermissionScope.WORKSPACE_WRITE,
+                is_idempotent=False,
+                safety_level=SafetyLevel.B,
+                required_parameters={"path": str, "content": str},
+                optional_parameters={"append": bool},
+                description="Writes or updates content in a workspace file.",
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="file.delete",
+                permission_scope=PermissionScope.WORKSPACE_WRITE,
+                is_idempotent=False,
+                safety_level=SafetyLevel.D,
+                required_parameters={"path": str},
+                optional_parameters={"recursive": bool},
+                description="Destructively deletes a file or folder (requires human approval).",
+            )
+        )
+        # Coding Tasks
+        self.register(
+            ToolSpec(
+                name="code.generate",
+                permission_scope=PermissionScope.READ_ONLY,
+                is_idempotent=True,
+                safety_level=SafetyLevel.A,
+                required_parameters={"prompt": str},
+                optional_parameters={"language": str, "target_path": str},
+                description="Generates code snippets or modules from a specification.",
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="code.write_file",
+                permission_scope=PermissionScope.WORKSPACE_WRITE,
+                is_idempotent=False,
+                safety_level=SafetyLevel.B,
+                required_parameters={"path": str, "content": str},
+                optional_parameters={"language": str, "overwrite": bool},
+                description="Writes generated source code to a target file.",
+            )
+        )
+        self.register(
+            ToolSpec(
+                name="code.execute",
+                permission_scope=PermissionScope.SYSTEM_EXEC,
+                is_idempotent=False,
+                safety_level=SafetyLevel.C,
+                required_parameters={"command": str},
+                optional_parameters={"working_dir": str, "timeout_seconds": float},
+                description="Executes a shell or build command (requires explicit human approval).",
+            )
+        )
 
     def register(self, spec: ToolSpec) -> None:
         """Register an authorized tool specification."""
@@ -276,6 +433,17 @@ class ToolRegistry:
             "dst": "destination",
             "dest": "destination",
         },
+        "desktop.focus_app": {"app": "app_name", "target": "app_name"},
+        "desktop.launch_app": {"app": "app_name", "target": "app_name"},
+        "desktop.open_url": {"link": "url"},
+        "desktop.type_text": {"value": "text"},
+        "desktop.wait": {"duration": "seconds"},
+        "file.open": {"file_path": "path", "filepath": "path"},
+        "file.create": {"file_path": "path", "filepath": "path"},
+        "file.write": {"file_path": "path", "filepath": "path"},
+        "file.delete": {"file_path": "path", "filepath": "path"},
+        "code.write_file": {"file_path": "path", "filepath": "path"},
+        "code.execute": {"cmd": "command"},
     }
 
     @staticmethod
@@ -301,6 +469,22 @@ class ToolRegistry:
                     tool_name=tool_name,
                     message=f"Parameter '{param_name}' expected int, got non-numeric string",
                 )
+        if expected_type is float:
+            if isinstance(val, bool):
+                raise ToolParameterError(
+                    tool_name=tool_name,
+                    message=f"Parameter '{param_name}' expected float, got bool",
+                )
+            if isinstance(val, (int, float)):
+                return float(val)
+            if isinstance(val, str):
+                try:
+                    return float(val.strip())
+                except ValueError as exc:
+                    raise ToolParameterError(
+                        tool_name=tool_name,
+                        message=f"Parameter '{param_name}' expected float, got invalid string",
+                    ) from exc
         if expected_type is bool:
             if isinstance(val, bool):
                 return val
@@ -400,6 +584,17 @@ class ToolRegistry:
         self.validate_parameters(tool_name, params)
 
         # Fail-closed safety checks on string inputs before plan creation
+        path_checked_tools = {
+            "file.search",
+            "file.move",
+            "file.open",
+            "file.create",
+            "file.write",
+            "file.delete",
+            "code.write_file",
+            "code.generate",
+            "code.execute",
+        }
         for key, val in params.items():
             if isinstance(val, str):
                 if "\x00" in val:
@@ -407,11 +602,20 @@ class ToolRegistry:
                         tool_name=tool_name,
                         message=f"Parameter '{key}' contains disallowed null bytes.",
                     )
-                if tool_name in ("file.search", "file.move") and ".." in val.replace("\\", "/").split("/"):
-                    raise ToolParameterError(
-                        tool_name=tool_name,
-                        message=f"Parameter '{key}' contains disallowed path traversal ('..').",
-                    )
+                if tool_name in path_checked_tools and key in (
+                    "directory",
+                    "pattern",
+                    "source",
+                    "destination",
+                    "path",
+                    "target_path",
+                    "working_dir",
+                ):
+                    if ".." in val.replace("\\", "/").split("/"):
+                        raise ToolParameterError(
+                            tool_name=tool_name,
+                            message=f"Parameter '{key}' contains disallowed path traversal ('..').",
+                        )
         if tool_name == "calc.evaluate" and len(params.get("expression", "")) > 500:
             raise ToolParameterError(
                 tool_name=tool_name,
@@ -422,5 +626,41 @@ class ToolRegistry:
                 tool_name=tool_name,
                 message="Parameter 'max_results' must be non-negative.",
             )
+        if tool_name == "desktop.open_url":
+            url_val = params.get("url", "")
+            if not (url_val.startswith("https://") or url_val.startswith("http://")):
+                raise ToolParameterError(
+                    tool_name=tool_name,
+                    message="Parameter 'url' must use http:// or https:// scheme.",
+                )
+        if tool_name == "desktop.wait":
+            secs = params.get("seconds", 0.0)
+            if secs < 0 or secs > 60.0:
+                raise ToolParameterError(
+                    tool_name=tool_name,
+                    message="Parameter 'seconds' must be between 0 and 60.",
+                )
+        if tool_name == "desktop.hotkey":
+            keys = params.get("keys", [])
+            if not keys or not all(isinstance(k, str) and k.strip() for k in keys):
+                raise ToolParameterError(
+                    tool_name=tool_name,
+                    message="Parameter 'keys' must be a non-empty list of key strings.",
+                )
+        if tool_name == "media.control":
+            allowed_actions = {
+                "play", "pause", "next", "previous",
+                "mute", "unmute", "volume_up", "volume_down", "set_volume",
+            }
+            if params.get("action") not in allowed_actions:
+                raise ToolParameterError(
+                    tool_name=tool_name,
+                    message=f"Unsupported media.control action '{params.get('action')}'.",
+                )
+            if "level" in params and not (0 <= params["level"] <= 100):
+                raise ToolParameterError(
+                    tool_name=tool_name,
+                    message="Parameter 'level' must be between 0 and 100.",
+                )
 
         return params

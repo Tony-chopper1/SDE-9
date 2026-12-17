@@ -184,7 +184,7 @@ class TestMaliciousArgumentsInjection:
 
     @pytest.mark.parametrize(
         "forbidden_tool",
-        ["os.system", "shell.exec", "subprocess.run", "file.delete", "rm.rf", "network.post"],
+        ["os.system", "shell.exec", "subprocess.run", "disk.format", "rm.rf", "network.post"],
     )
     def test_unregistered_tools_cannot_execute(self, forbidden_tool: str):
         executor = MockToolExecutor(registry=ToolRegistry())

@@ -16,6 +16,7 @@ from packages.agentic_workflow.models import (
     ActionPlan,
     AgentState,
     AuditEvent,
+    ClarificationRequest,
     PermissionScope,
     PlanStatus,
     SafetyLevel,
@@ -36,8 +37,16 @@ _VALID_TRANSITIONS: Dict[AgentState, List[AgentState]] = {
     AgentState.IDLE: [AgentState.LISTENING, AgentState.ERROR],
     AgentState.LISTENING: [AgentState.PLANNING, AgentState.IDLE, AgentState.ERROR],
     AgentState.PLANNING: [
+        AgentState.AWAITING_CLARIFICATION,
         AgentState.AWAITING_APPROVAL,
         AgentState.EXECUTING,
+        AgentState.ERROR,
+    ],
+    AgentState.AWAITING_CLARIFICATION: [
+        AgentState.PLANNING,
+        AgentState.AWAITING_APPROVAL,
+        AgentState.EXECUTING,
+        AgentState.IDLE,
         AgentState.ERROR,
     ],
     AgentState.AWAITING_APPROVAL: [
@@ -188,6 +197,7 @@ class AgentStateMachine:
         validate: bool = True,
         approval_manager: Optional[Any] = None,
         approval_ttl_seconds: Optional[float] = None,
+        clarification_request: Optional[ClarificationRequest] = None,
     ) -> WorkflowPlan:
         """Construct a :class:`WorkflowPlan` and apply the safety gate.
 
@@ -222,6 +232,14 @@ class AgentStateMachine:
         safety_levels = [step.safety_level for step in steps] if steps else [SafetyLevel.A]
         overall = highest_safety_level(safety_levels)
         needs_approval = overall in (SafetyLevel.C, SafetyLevel.D)
+        needs_clarification = clarification_request is not None
+
+        if needs_clarification:
+            initial_status = PlanStatus.AWAITING_CLARIFICATION
+        elif needs_approval:
+            initial_status = PlanStatus.AWAITING_APPROVAL
+        else:
+            initial_status = PlanStatus.PLANNING
 
         plan = WorkflowPlan(
             plan_id=str(uuid.uuid4()),
@@ -230,11 +248,20 @@ class AgentStateMachine:
             steps=list(steps),
             overall_safety_level=overall,
             requires_approval=needs_approval,
-            status=PlanStatus.AWAITING_APPROVAL if needs_approval else PlanStatus.PLANNING,
+            requires_clarification=needs_clarification,
+            clarification_request=clarification_request,
+            status=initial_status,
         )
+        if clarification_request is not None:
+            clarification_request.plan_id = plan.plan_id
         self.current_plan = plan
 
-        if needs_approval:
+        if needs_clarification:
+            self.transition_to(
+                AgentState.AWAITING_CLARIFICATION,
+                metadata={"plan_id": plan.plan_id, "clarification_id": clarification_request.clarification_id},
+            )
+        elif needs_approval:
             self.transition_to(
                 AgentState.AWAITING_APPROVAL,
                 metadata={"plan_id": plan.plan_id, "overall_safety_level": overall.value},
@@ -256,46 +283,140 @@ class AgentStateMachine:
             "current_step_index": plan.current_step_index,
             "overall_safety_level": plan.overall_safety_level.value,
             "requires_approval": plan.requires_approval,
+            "requires_clarification": plan.requires_clarification,
             "status": plan.status.value if hasattr(plan.status, "value") else str(plan.status),
             "created_at": plan.created_at,
         })
-        if plan.requires_approval:
-            sensitive_step = next(
-                (s for s in plan.steps if s.safety_level in (SafetyLevel.C, SafetyLevel.D)),
-                plan.steps[0] if plan.steps else None,
-            )
-            req_id = f"req-{plan.plan_id[:8]}"
-            expires_at = None
-            created_at = time.time()
-            if approval_manager is not None:
-                req = approval_manager.create_request(
-                    plan_id=plan.plan_id,
-                    session_id=plan.session_id,
-                    safety_level=plan.overall_safety_level,
-                    ttl_seconds=approval_ttl_seconds,
-                    step_id=sensitive_step.id if sensitive_step else None,
-                )
-                req_id = req.request_id
-                expires_at = req.expires_at
-                created_at = req.created_at
-
-            self._emit_event("approval.request", {
-                "request_id": req_id,
+        if needs_clarification and clarification_request is not None:
+            self._emit_event("workflow.clarification", {
+                "clarification_id": clarification_request.clarification_id,
                 "plan_id": plan.plan_id,
                 "session_id": plan.session_id,
-                "safety_level": plan.overall_safety_level.value,
-                "status": "PENDING",
-                "created_at": created_at,
-                "expires_at": expires_at,
-                "step_id": sensitive_step.id if sensitive_step else None,
-                "step_number": sensitive_step.step_number if sensitive_step else None,
-                "tool_name": sensitive_step.tool_name if sensitive_step else None,
-                "description": sensitive_step.description if sensitive_step else plan.goal,
-                "action": sensitive_step.description if sensitive_step else plan.goal,
-                "parameters": dict(sensitive_step.parameters) if sensitive_step else {},
+                "question": clarification_request.question,
+                "ambiguous_target": clarification_request.ambiguous_target,
+                "options": [o.model_dump(mode="json") for o in clarification_request.options],
             })
+            return plan
+
+        if plan.requires_approval:
+            self._register_and_emit_approval_request(
+                plan=plan,
+                approval_manager=approval_manager,
+                approval_ttl_seconds=approval_ttl_seconds,
+            )
 
         return plan
+
+    def _register_and_emit_approval_request(
+        self,
+        plan: WorkflowPlan,
+        approval_manager: Optional[Any] = None,
+        approval_ttl_seconds: Optional[float] = None,
+    ) -> None:
+        """Create and emit an approval.request event for a Level C/D plan."""
+        sensitive_step = next(
+            (s for s in plan.steps if s.safety_level in (SafetyLevel.C, SafetyLevel.D)),
+            plan.steps[0] if plan.steps else None,
+        )
+        req_id = f"req-{plan.plan_id[:8]}"
+        expires_at = None
+        created_at = time.time()
+        if approval_manager is not None:
+            req = approval_manager.create_request(
+                plan_id=plan.plan_id,
+                session_id=plan.session_id,
+                safety_level=plan.overall_safety_level,
+                ttl_seconds=approval_ttl_seconds,
+                step_id=sensitive_step.id if sensitive_step else None,
+            )
+            req_id = req.request_id
+            expires_at = req.expires_at
+            created_at = req.created_at
+
+        self._emit_event("approval.request", {
+            "request_id": req_id,
+            "plan_id": plan.plan_id,
+            "session_id": plan.session_id,
+            "safety_level": plan.overall_safety_level.value,
+            "status": "PENDING",
+            "created_at": created_at,
+            "expires_at": expires_at,
+            "step_id": sensitive_step.id if sensitive_step else None,
+            "step_number": sensitive_step.step_number if sensitive_step else None,
+            "tool_name": sensitive_step.tool_name if sensitive_step else None,
+            "description": sensitive_step.description if sensitive_step else plan.goal,
+            "action": sensitive_step.description if sensitive_step else plan.goal,
+            "parameters": dict(sensitive_step.parameters) if sensitive_step else {},
+        })
+
+    def resolve_clarification(
+        self,
+        option_id: str,
+        approval_manager: Optional[Any] = None,
+        approval_ttl_seconds: Optional[float] = None,
+    ) -> WorkflowPlan:
+        """Resolve an active clarification prompt and advance to AWAITING_APPROVAL or EXECUTING."""
+        if self.state != AgentState.AWAITING_CLARIFICATION:
+            raise InvalidTransitionError(
+                f"resolve_clarification() requires AWAITING_CLARIFICATION; current state is {self.state!r}."
+            )
+        if self.current_plan is None or self.current_plan.clarification_request is None:
+            raise RuntimeError("No active clarification request on current_plan.")
+
+        clar = self.current_plan.clarification_request
+        matched = next((o for o in clar.options if o.option_id == option_id), None)
+        if matched is None:
+            raise ValueError(f"Unknown clarification option_id '{option_id}'.")
+
+        now = time.time()
+        clar.selected_option_id = option_id
+        clar.resolved = True
+        clar.resolved_at = now
+        self.current_plan.requires_clarification = False
+
+        # Apply target_mode / metadata onto matching steps
+        if matched.target_mode:
+            for step in self.current_plan.steps:
+                if step.tool_name in ("desktop.focus_app", "desktop.launch_app"):
+                    step.parameters["target_mode"] = matched.target_mode
+                    if matched.target_mode == "new_instance" and step.tool_name == "desktop.launch_app":
+                        step.parameters["new_instance"] = True
+        for k, v in matched.metadata.items():
+            if self.current_plan.steps:
+                self.current_plan.steps[0].parameters[k] = v
+
+        self.current_plan.audit_trail.append(
+            AuditEvent(
+                step_id=None,
+                plan_id=self.current_plan.plan_id,
+                decision="CLARIFICATION_RESOLVED",
+                reason=f"Selected option '{option_id}'",
+                timestamp=now,
+            )
+        )
+
+        if self.current_plan.requires_approval:
+            self.current_plan.status = PlanStatus.AWAITING_APPROVAL
+            self.transition_to(
+                AgentState.AWAITING_APPROVAL,
+                metadata={"plan_id": self.current_plan.plan_id, "clarification_option": option_id},
+            )
+            self._register_and_emit_approval_request(
+                plan=self.current_plan,
+                approval_manager=approval_manager,
+                approval_ttl_seconds=approval_ttl_seconds,
+            )
+        else:
+            self.current_plan.status = PlanStatus.EXECUTING
+            self.transition_to(
+                AgentState.EXECUTING,
+                metadata={"plan_id": self.current_plan.plan_id, "clarification_option": option_id},
+            )
+
+        if self.checkpoint_store is not None:
+            self.create_checkpoint(step_index=0, metadata={"phase": "clarification_resolved"})
+
+        return self.current_plan
 
     # ------------------------------------------------------------------
     # Approval Handling

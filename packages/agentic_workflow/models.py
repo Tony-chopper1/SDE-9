@@ -67,7 +67,7 @@ class AgentState(str, Enum):
     """Finite states of the agentic decision loop.
 
     Transitions:
-        IDLE → LISTENING → PLANNING → AWAITING_APPROVAL → EXECUTING → VERIFYING → RESPONDING → IDLE
+        IDLE → LISTENING → PLANNING → AWAITING_CLARIFICATION → AWAITING_APPROVAL → EXECUTING → VERIFYING → RESPONDING → IDLE
         Any state → ERROR (on unrecoverable failure)
         ERROR → IDLE (on recovery/reset)
     """
@@ -75,11 +75,22 @@ class AgentState(str, Enum):
     IDLE = "IDLE"
     LISTENING = "LISTENING"
     PLANNING = "PLANNING"
+    AWAITING_CLARIFICATION = "AWAITING_CLARIFICATION"
     AWAITING_APPROVAL = "AWAITING_APPROVAL"
     EXECUTING = "EXECUTING"
     VERIFYING = "VERIFYING"
     RESPONDING = "RESPONDING"
     ERROR = "ERROR"
+
+
+class ActionCategory(str, Enum):
+    """High-level domain category for workflow action steps."""
+
+    DESKTOP_UI = "desktop_ui"
+    MEDIA_CONTROL = "media_control"
+    FILE_SYSTEM = "file_system"
+    CODING = "coding"
+    GENERAL = "general"
 
 
 class PermissionScope(str, Enum):
@@ -110,6 +121,7 @@ class PlanStatus(str, Enum):
 
     PENDING = "PENDING"
     PLANNING = "PLANNING"
+    AWAITING_CLARIFICATION = "AWAITING_CLARIFICATION"
     AWAITING_APPROVAL = "AWAITING_APPROVAL"
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
@@ -209,6 +221,33 @@ class WorkflowStep(BaseModel):
     is_idempotent: bool = True
     # Week 3 Enhancements (D15-16)
     idempotency_key: Optional[str] = None
+    # Action domain category for desktop, file, media, and coding orchestration
+    action_category: Optional[ActionCategory] = None
+
+
+class ClarificationOption(BaseModel):
+    """Selectable disambiguation option when a workflow target is ambiguous."""
+
+    option_id: str
+    label: str
+    description: str = ""
+    target_mode: Optional[str] = None
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ClarificationRequest(BaseModel):
+    """Interactive clarification prompt attached to an ambiguous workflow plan."""
+
+    clarification_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    plan_id: str = ""
+    session_id: str
+    question: str
+    ambiguous_target: Optional[str] = None
+    options: List[ClarificationOption] = Field(default_factory=list)
+    selected_option_id: Optional[str] = None
+    resolved: bool = False
+    resolved_at: Optional[float] = None
+    created_at: float = Field(default_factory=time.time)
 
 
 class AuditEvent(BaseModel):
@@ -310,6 +349,9 @@ class WorkflowPlan(BaseModel):
     audit_trail: List[AuditEvent] = Field(default_factory=list)
     # Week 3: Step-level safe execution audit trail
     step_audit_trail: List[StepAuditEvent] = Field(default_factory=list)
+    # Week 4+: Interactive clarification state for ambiguous targets
+    requires_clarification: bool = False
+    clarification_request: Optional[ClarificationRequest] = None
 
 
 # Backward compatibility alias for Week 1 codebase

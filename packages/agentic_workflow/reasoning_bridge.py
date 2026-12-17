@@ -18,8 +18,11 @@ from packages.agentic_workflow.approval import ApprovalManager
 from packages.agentic_workflow.checkpoint import CheckpointStore
 from packages.agentic_workflow.mock_executor import MockToolExecutor
 from packages.agentic_workflow.models import (
+    ActionCategory,
     AgentState,
     ApprovalRequest,
+    ClarificationOption,
+    ClarificationRequest,
     PermissionScope,
     PlanStatus,
     SafetyLevel,
@@ -43,11 +46,13 @@ class ReasoningBridgeResult(BaseModel):
     tool_name: Optional[str] = None
     permission_granted: bool = False
     approval_required: bool = False
+    clarification_required: bool = False
     plan_created: bool = False
     executed: bool = False
     status: str = "not_required"
     plan: Optional[WorkflowPlan] = None
     approval_request: Optional[ApprovalRequest] = None
+    clarification_request: Optional[ClarificationRequest] = None
     error: Optional[str] = None
     steps_summary: List[Dict[str, Any]] = Field(default_factory=list)
 
@@ -252,12 +257,69 @@ class ReasoningWorkflowBridge:
             parameters=normalized_params,
             safety_level=safety_level,
             is_idempotent=spec.is_idempotent,
+            action_category=(
+                policy_entry.action_category
+                if policy_entry is not None
+                else ActionCategory.GENERAL
+            ),
         )
         if spec.is_idempotent:
             step.idempotency_key = MockToolExecutor.compute_idempotency_key(
                 tool_name=tool_name,
                 parameters=normalized_params,
                 step_id=step.id,
+            )
+
+        clarification_req: Optional[ClarificationRequest] = None
+        needs_clarification = bool(
+            getattr(reasoning_result, "needs_clarification", False)
+            or intent == "AMBIGUOUS_TARGET"
+        )
+        if needs_clarification:
+            raw_opts = getattr(reasoning_result, "clarification_options", None) or []
+            options: List[ClarificationOption] = []
+            for idx, opt in enumerate(raw_opts):
+                if isinstance(opt, ClarificationOption):
+                    options.append(opt)
+                elif isinstance(opt, dict):
+                    options.append(ClarificationOption.model_validate(opt))
+                else:
+                    options.append(
+                        ClarificationOption(
+                            option_id=f"opt-{idx + 1}",
+                            label=str(opt),
+                        )
+                    )
+            if not options:
+                target_label = (
+                    normalized_params.get("app_name")
+                    or normalized_params.get("path")
+                    or tool_name
+                )
+                options = [
+                    ClarificationOption(
+                        option_id="existing_window",
+                        label=f"Use already-open {target_label} window",
+                        target_mode="existing_window",
+                    ),
+                    ClarificationOption(
+                        option_id="new_instance",
+                        label=f"Open a new {target_label} instance",
+                        target_mode="new_instance",
+                    ),
+                ]
+            clarification_req = ClarificationRequest(
+                session_id=session_id,
+                question=str(
+                    getattr(reasoning_result, "clarification_question", None)
+                    or f"Multiple targets detected for {tool_name}. How should I proceed?"
+                ),
+                ambiguous_target=str(
+                    normalized_params.get("app_name")
+                    or normalized_params.get("path")
+                    or tool_name
+                ),
+                options=options,
             )
 
         fsm = state_machine or AgentStateMachine(
@@ -276,7 +338,29 @@ class ReasoningWorkflowBridge:
             steps=[step],
             approval_manager=self.approval_manager,
             approval_ttl_seconds=ttl_seconds or self.default_ttl_seconds,
+            clarification_request=clarification_req,
         )
+
+        if plan.requires_clarification:
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent=intent,
+                requires_tool=True,
+                direct_response=direct_response,
+                tool_name=tool_name,
+                permission_granted=has_scope,
+                approval_required=plan.requires_approval,
+                clarification_required=True,
+                plan_created=True,
+                executed=False,
+                status="awaiting_clarification",
+                plan=plan,
+                clarification_request=plan.clarification_request,
+                steps_summary=[
+                    {"id": s.id, "tool_name": s.tool_name, "status": s.status}
+                    for s in plan.steps
+                ],
+            )
 
         approval_req = self.approval_manager.get_request_for_plan(plan.plan_id)
 
@@ -360,6 +444,7 @@ class ReasoningWorkflowBridge:
         auto_execute: bool = True,
         ttl_seconds: Optional[float] = None,
         state_machine: Optional[AgentStateMachine] = None,
+        clarification_request: Optional[ClarificationRequest] = None,
     ) -> ReasoningBridgeResult:
         """Schedule an explicit multi-step workflow proposal under policy & approval gates."""
         for step in steps:
@@ -390,6 +475,8 @@ class ReasoningWorkflowBridge:
             )
 
         for step in steps:
+            if step.action_category is None and step.tool_name in POLICY_MATRIX:
+                step.action_category = POLICY_MATRIX[step.tool_name].action_category
             try:
                 step.parameters = self.registry.normalize_and_validate_parameters(
                     tool_name=step.tool_name,
@@ -425,7 +512,27 @@ class ReasoningWorkflowBridge:
             steps=steps,
             approval_manager=self.approval_manager,
             approval_ttl_seconds=ttl_seconds or self.default_ttl_seconds,
+            clarification_request=clarification_request,
         )
+        if plan.requires_clarification:
+            return ReasoningBridgeResult(
+                session_id=session_id,
+                intent="MULTI_STEP_WORKFLOW",
+                requires_tool=True,
+                tool_name=steps[0].tool_name if steps else None,
+                permission_granted=False,
+                approval_required=plan.requires_approval,
+                clarification_required=True,
+                plan_created=True,
+                executed=False,
+                status="awaiting_clarification",
+                plan=plan,
+                clarification_request=plan.clarification_request,
+                steps_summary=[
+                    {"id": s.id, "tool_name": s.tool_name, "status": s.status}
+                    for s in plan.steps
+                ],
+            )
         approval_req = self.approval_manager.get_request_for_plan(plan.plan_id)
 
         if plan.requires_approval:
