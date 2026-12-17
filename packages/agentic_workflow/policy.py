@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from packages.agentic_workflow.models import ActionCategory, PermissionScope, SafetyLevel
+from packages.agentic_workflow.models import PermissionScope, SafetyLevel
 
 
 @dataclass(frozen=True)
@@ -25,7 +25,6 @@ class PolicyMatrixEntry:
     is_idempotent: bool
     allowed_in_mock: bool
     description: str
-    action_category: ActionCategory = ActionCategory.GENERAL
 
 
 SAFETY_LEVEL_POLICY: Dict[SafetyLevel, Dict[str, Any]] = {
@@ -87,150 +86,6 @@ POLICY_MATRIX: Dict[str, PolicyMatrixEntry] = {
         is_idempotent=False,
         allowed_in_mock=False,
         description="Moves or renames files within workspace (gated by human approval).",
-        action_category=ActionCategory.FILE_SYSTEM,
-    ),
-    # Desktop / UI Automation & 3rd-party application targeting
-    "desktop.focus_app": PolicyMatrixEntry(
-        tool_name="desktop.focus_app",
-        safety_level=SafetyLevel.B,
-        permission_scope=PermissionScope.WORKSPACE_WRITE,
-        requires_approval=False,
-        is_idempotent=True,
-        allowed_in_mock=False,
-        description="Focuses an open desktop or third-party application window.",
-        action_category=ActionCategory.DESKTOP_UI,
-    ),
-    "desktop.launch_app": PolicyMatrixEntry(
-        tool_name="desktop.launch_app",
-        safety_level=SafetyLevel.B,
-        permission_scope=PermissionScope.WORKSPACE_WRITE,
-        requires_approval=False,
-        is_idempotent=False,
-        allowed_in_mock=False,
-        description="Launches a desktop or third-party application.",
-        action_category=ActionCategory.DESKTOP_UI,
-    ),
-    "desktop.open_url": PolicyMatrixEntry(
-        tool_name="desktop.open_url",
-        safety_level=SafetyLevel.B,
-        permission_scope=PermissionScope.WORKSPACE_WRITE,
-        requires_approval=False,
-        is_idempotent=True,
-        allowed_in_mock=False,
-        description="Opens an http/https URL in a browser or target app.",
-        action_category=ActionCategory.DESKTOP_UI,
-    ),
-    "desktop.type_text": PolicyMatrixEntry(
-        tool_name="desktop.type_text",
-        safety_level=SafetyLevel.B,
-        permission_scope=PermissionScope.WORKSPACE_WRITE,
-        requires_approval=False,
-        is_idempotent=False,
-        allowed_in_mock=False,
-        description="Types text into the focused or targeted application window.",
-        action_category=ActionCategory.DESKTOP_UI,
-    ),
-    "desktop.hotkey": PolicyMatrixEntry(
-        tool_name="desktop.hotkey",
-        safety_level=SafetyLevel.B,
-        permission_scope=PermissionScope.WORKSPACE_WRITE,
-        requires_approval=False,
-        is_idempotent=False,
-        allowed_in_mock=False,
-        description="Sends a keyboard shortcut chord to the focused or targeted app.",
-        action_category=ActionCategory.DESKTOP_UI,
-    ),
-    "desktop.wait": PolicyMatrixEntry(
-        tool_name="desktop.wait",
-        safety_level=SafetyLevel.A,
-        permission_scope=PermissionScope.READ_ONLY,
-        requires_approval=False,
-        is_idempotent=True,
-        allowed_in_mock=False,
-        description="Waits for a bounded duration between UI automation steps.",
-        action_category=ActionCategory.DESKTOP_UI,
-    ),
-    "media.control": PolicyMatrixEntry(
-        tool_name="media.control",
-        safety_level=SafetyLevel.B,
-        permission_scope=PermissionScope.WORKSPACE_WRITE,
-        requires_approval=False,
-        is_idempotent=True,
-        allowed_in_mock=False,
-        description="Controls media playback and system/app volume.",
-        action_category=ActionCategory.MEDIA_CONTROL,
-    ),
-    # Universal File & Folder Actions
-    "file.open": PolicyMatrixEntry(
-        tool_name="file.open",
-        safety_level=SafetyLevel.A,
-        permission_scope=PermissionScope.READ_ONLY,
-        requires_approval=False,
-        is_idempotent=True,
-        allowed_in_mock=False,
-        description="Opens or reads a file or folder in workspace/target app.",
-        action_category=ActionCategory.FILE_SYSTEM,
-    ),
-    "file.create": PolicyMatrixEntry(
-        tool_name="file.create",
-        safety_level=SafetyLevel.B,
-        permission_scope=PermissionScope.WORKSPACE_WRITE,
-        requires_approval=False,
-        is_idempotent=False,
-        allowed_in_mock=False,
-        description="Creates a new file or folder in the workspace.",
-        action_category=ActionCategory.FILE_SYSTEM,
-    ),
-    "file.write": PolicyMatrixEntry(
-        tool_name="file.write",
-        safety_level=SafetyLevel.B,
-        permission_scope=PermissionScope.WORKSPACE_WRITE,
-        requires_approval=False,
-        is_idempotent=False,
-        allowed_in_mock=False,
-        description="Writes or updates content in a workspace file.",
-        action_category=ActionCategory.FILE_SYSTEM,
-    ),
-    "file.delete": PolicyMatrixEntry(
-        tool_name="file.delete",
-        safety_level=SafetyLevel.D,
-        permission_scope=PermissionScope.WORKSPACE_WRITE,
-        requires_approval=True,
-        is_idempotent=False,
-        allowed_in_mock=False,
-        description="Destructively deletes a file or folder (strictly gated by human approval).",
-        action_category=ActionCategory.FILE_SYSTEM,
-    ),
-    # Coding Tasks
-    "code.generate": PolicyMatrixEntry(
-        tool_name="code.generate",
-        safety_level=SafetyLevel.A,
-        permission_scope=PermissionScope.READ_ONLY,
-        requires_approval=False,
-        is_idempotent=True,
-        allowed_in_mock=False,
-        description="Generates code snippets or modules from a specification.",
-        action_category=ActionCategory.CODING,
-    ),
-    "code.write_file": PolicyMatrixEntry(
-        tool_name="code.write_file",
-        safety_level=SafetyLevel.B,
-        permission_scope=PermissionScope.WORKSPACE_WRITE,
-        requires_approval=False,
-        is_idempotent=False,
-        allowed_in_mock=False,
-        description="Writes generated source code to a target file.",
-        action_category=ActionCategory.CODING,
-    ),
-    "code.execute": PolicyMatrixEntry(
-        tool_name="code.execute",
-        safety_level=SafetyLevel.C,
-        permission_scope=PermissionScope.SYSTEM_EXEC,
-        requires_approval=True,
-        is_idempotent=False,
-        allowed_in_mock=False,
-        description="Executes a shell or build command (strictly gated by human approval).",
-        action_category=ActionCategory.CODING,
     ),
 }
 

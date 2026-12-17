@@ -59,9 +59,9 @@ describe('EngineStatusPanel Component', () => {
       />
     );
 
-    expect(screen.getByText('Not reported')).toBeTruthy();
+    expect(screen.getByLabelText('Engine: Offline')).toBeTruthy();
     expect(screen.getByText('—')).toBeTruthy();
-    expect(screen.getByText('Offline')).toBeTruthy();
+    expect(screen.getByLabelText('Speech API: Offline')).toBeTruthy();
 
     const panelRegion = screen.getByRole('region', { name: /ENGINE STATUS/i });
     const redDots = panelRegion.querySelectorAll('.dot-red');

@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { ContextSourcePanel } from '../components/ContextSourcePanel';
-import { TypedVoicebotClient } from '../api_client';
 
 afterEach(() => {
   cleanup();
@@ -21,17 +20,17 @@ describe('ContextSourcePanel Component', () => {
     expect(toggleBtn.getAttribute('aria-checked')).toBe('false');
 
     expect(
-      screen.getByText('Screen context is disabled. Only spoken audio input is captured.')
+      screen.getByText('Screen observation is disabled.')
     ).toBeTruthy();
     expect(
-      screen.getByText(/Privacy First: No screen contents/i)
+      screen.getByText(/No screen frames or application context are collected/i)
     ).toBeTruthy();
 
     fireEvent.click(toggleBtn);
     expect(onToggle).toHaveBeenCalledWith(true);
   });
 
-  it('displays clearly labeled mock demonstration context when Screen Context is ON', () => {
+  it('does not fabricate screen context outside the desktop runtime', () => {
     const onToggle = vi.fn();
     render(
       <ContextSourcePanel
@@ -43,97 +42,90 @@ describe('ContextSourcePanel Component', () => {
     const toggleBtn = screen.getByRole('switch');
     expect(toggleBtn.getAttribute('aria-checked')).toBe('true');
 
-    expect(screen.getByText('MOCK DEMO')).toBeTruthy();
-    expect(screen.getByText(/Demonstration mode: Simulated application context/i)).toBeTruthy();
-    expect(screen.getByText('Visual Studio Code')).toBeTruthy();
-    expect(screen.getByText('app.py — SDK-9 Voicebot (Mock Context)')).toBeTruthy();
-    expect(screen.getByText(/def handle_voice_query/i)).toBeTruthy();
-
-    // Verify sources tags
-    expect(screen.getByText(/Audio VAD Engine/i)).toBeTruthy();
-    expect(screen.getByText(/Mock Window Sensor/i)).toBeTruthy();
-    expect(screen.getByText(/Session History Turns/i)).toBeTruthy();
+    expect(screen.getByText('OBSERVATION UNAVAILABLE')).toBeTruthy();
+    expect(screen.getByText(/No simulated screen data is used/i)).toBeTruthy();
+    expect(screen.queryByText(/def handle_voice_query/i)).toBeNull();
+    expect(screen.getByText(/Window unavailable/i)).toBeTruthy();
   });
 
-  it('triggers manual context sync test via client and displays live backend success feedback', async () => {
-    const mockClient = new TypedVoicebotClient();
-    vi.spyOn(mockClient, 'submitContext').mockResolvedValueOnce({
-      success: true,
-      data: {
-        context_id: 'ctx-test-1',
-        status: 'accepted',
-        relevant_context: 'VS Code app.py active mock context',
-      },
-      timestamp: Date.now(),
-    });
-
+  it('fails clearly when a live screen request has no desktop integration', async () => {
     render(
       <ContextSourcePanel
         isScreenContextEnabled={true}
         onToggleScreenContext={vi.fn()}
-        client={mockClient}
       />
     );
 
-    const syncBtn = screen.getByRole('button', { name: 'Test Context Sync with API' });
+    const syncBtn = screen.getByRole('button', { name: 'Ask about current screen' });
     fireEvent.click(syncBtn);
 
     await waitFor(() => {
-      expect(screen.getByText('LIVE')).toBeTruthy();
-      expect(screen.getByText(/Context accepted by server/i)).toBeTruthy();
-      expect(screen.getByText(/Last synced:/i)).toBeTruthy();
+      expect(screen.getByRole('alert').textContent).toMatch(/only in the GNOME Wayland desktop app/i);
     });
   });
 
-  it('provides clearly labelled mock demo mode response when backend is unavailable (Failed to fetch)', async () => {
-    const mockClient = new TypedVoicebotClient();
-    // Simulate browser network failure when backend is offline
-    vi.spyOn(mockClient, 'submitContext').mockRejectedValueOnce(
-      new TypeError('Failed to fetch')
-    );
-
+  it('sends an explicit screen query through the live integration', async () => {
+    const onSyncDesktopContext = vi.fn().mockResolvedValue(undefined);
     render(
       <ContextSourcePanel
         isScreenContextEnabled={true}
         onToggleScreenContext={vi.fn()}
-        client={mockClient}
+        isDesktopRuntime={true}
+        onSyncDesktopContext={onSyncDesktopContext}
       />
     );
 
-    const syncBtn = screen.getByRole('button', { name: 'Test Context Sync with API' });
+    const syncBtn = screen.getByRole('button', { name: 'Ask about current screen' });
     fireEvent.click(syncBtn);
 
     await waitFor(() => {
-      // Check MOCK DEMO badge is displayed
-      const demoBadges = screen.getAllByText('MOCK DEMO');
-      expect(demoBadges.length).toBeGreaterThanOrEqual(2);
-      expect(
-        screen.getByText(/Mock Demo Mode: Context processed locally \(Backend server offline\)/i)
-      ).toBeTruthy();
-      expect(screen.getByText(/Last synced:/i)).toBeTruthy();
+      expect(onSyncDesktopContext).toHaveBeenCalledOnce();
+      expect(screen.getByText(/Screen question sent with the latest authorized visual context/i)).toBeTruthy();
     });
   });
 
-  it('handles and displays error message on actual API failure (HTTP 500 error)', async () => {
-    const mockClient = new TypedVoicebotClient();
-    vi.spyOn(mockClient, 'submitContext').mockRejectedValueOnce(
-      new Error('Submit context failed with HTTP 500')
-    );
-
+  it('renders only the latest sampled frame as a local preview', () => {
     render(
       <ContextSourcePanel
         isScreenContextEnabled={true}
         onToggleScreenContext={vi.fn()}
-        client={mockClient}
+        isDesktopRuntime={true}
+        latestPreview={{
+          sequence: 2,
+          capturedAt: 123,
+          timestampNs: null,
+          sourceIndex: 0,
+          width: 640,
+          height: 360,
+          mimeType: 'image/jpeg',
+          byteLength: 4,
+          imageBase64: 'dGVzdA==',
+        }}
       />
     );
 
-    const syncBtn = screen.getByRole('button', { name: 'Test Context Sync with API' });
+    expect(
+      screen.getByAltText('Latest authorized desktop observation preview').getAttribute('src')
+    ).toContain('dGVzdA==');
+    expect(screen.getByText(/Preview 640x360/)).toBeTruthy();
+  });
+
+  it('surfaces errors from the live observation request', async () => {
+    render(
+      <ContextSourcePanel
+        isScreenContextEnabled={true}
+        onToggleScreenContext={vi.fn()}
+        isDesktopRuntime={true}
+        onSyncDesktopContext={vi.fn().mockRejectedValue(new Error('Analysis failed.'))}
+      />
+    );
+
+    const syncBtn = screen.getByRole('button', { name: 'Ask about current screen' });
     fireEvent.click(syncBtn);
 
     await waitFor(() => {
       const alert = screen.getByRole('alert');
-      expect(alert.textContent).toContain('Submit context failed with HTTP 500');
+      expect(alert.textContent).toContain('Analysis failed.');
     });
   });
 });

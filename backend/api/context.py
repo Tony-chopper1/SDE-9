@@ -52,6 +52,7 @@ class DesktopContextRequest(BaseModel):
     screenshot_base64: Optional[str] = Field(default=None, max_length=1_400_000)
     screenshot_mime_type: Literal["image/jpeg", "image/png", "image/webp"] = "image/jpeg"
     screenshot_consent_granted: bool = False
+    local_only: bool = False
     screen_context: Optional[str] = Field(default=None, max_length=8000)
     conversation_context: Optional[List[ConversationTurnPayload]] = Field(default=None, max_length=20)
 
@@ -82,6 +83,12 @@ async def submit_desktop_context(payload: DesktopContextRequest):
     win_title = (win_src.window_title if win_src else payload.window_title) or "Unavailable"
     app_type = win_src.app_type if win_src else "other"
     snippet = (win_src.visible_snippet if win_src else None) or payload.screen_context
+
+    if payload.local_only and context_service.is_visual_context_excluded(app_name, win_title):
+        raise HTTPException(
+            status_code=403,
+            detail="Visual analysis is disabled for this application or window.",
+        )
 
     if not question and win_src is None and not payload.screenshot_base64 and not payload.screen_context:
         raise HTTPException(
@@ -123,6 +130,7 @@ async def submit_desktop_context(payload: DesktopContextRequest):
             visible_text=snippet,
             consent_granted=payload.screenshot_consent_granted,
             incoming_history=history_dicts,
+            local_only=payload.local_only,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc

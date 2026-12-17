@@ -90,15 +90,17 @@ def test_chat_endpoint_pending():
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 501
 
-    data = response.json()["data"]
+    error = response.json()["error"]
 
-    assert response.json()["success"] is True
-    assert data["status"] == "completed"
-    assert data["response"]
-    assert data["requires_approval"] is False
-    assert data["request_id"]
+    assert response.json()["success"] is False
+    assert error["code"] == "HTTP_501"
+    assert error["message_safe_for_user"]
+    assert error["retryable"] is True
+    assert error["correlation_id"]
+    assert "message" not in error
+    assert "request_id" not in error
 
 
 def test_unexpected_error_does_not_leak_internal_details():

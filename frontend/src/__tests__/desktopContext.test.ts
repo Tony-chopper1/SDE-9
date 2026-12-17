@@ -7,7 +7,6 @@ import {
   parseActiveWindowCandidates,
   parseWindowListCandidates,
   resolveFriendlyAppName,
-  ScreenCaptureManager,
 } from '../../desktop/desktopContext';
 import {
   detectLinuxDisplayServer,
@@ -22,7 +21,7 @@ import {
 } from '../utils/actionProposal';
 import { computeSequenceDigest, windowMatchesTarget } from '../../desktop/desktopActionExecutor';
 
-describe('Desktop Context & ScreenCaptureManager (Stage 2)', () => {
+describe('Desktop Context', () => {
   it('classifies common Windows applications into IDE, browser, terminal, document, and other', () => {
     expect(classifyAppType('Code', 'app.py - SDK-9 - Visual Studio Code')).toBe('ide');
     expect(classifyAppType('chrome', 'FastAPI Docs - Google Chrome')).toBe('browser');
@@ -55,103 +54,6 @@ describe('Desktop Context & ScreenCaptureManager (Stage 2)', () => {
     expect(parseActiveWindowCandidates('', 100).available).toBe(false);
     expect(parseActiveWindowCandidates('not-json', 100).available).toBe(false);
     expect(parseActiveWindowCandidates('[]', 100).available).toBe(false);
-  });
-
-  it('keeps Screen Context OFF by default, requires explicit opt-in, and clears on disable', async () => {
-    const mockImage = {
-      getSize: () => ({ width: 1280, height: 720 }),
-      resize: () => mockImage,
-      toJPEG: () => Buffer.from('fake-jpeg-bytes'),
-    };
-    const getSources = vi.fn().mockResolvedValue([
-      {
-        id: 'screen:1:0',
-        display_id: '1',
-        name: 'Entire Screen',
-        thumbnail: mockImage,
-      },
-    ]);
-    const setOpacity = vi.fn();
-    const detectWindow = vi.fn().mockResolvedValue({
-      available: true,
-      appName: 'Visual Studio Code',
-      processName: 'Code',
-      windowTitle: 'app.py - VS Code',
-      appType: 'ide',
-      pid: 2222,
-      bounds: { x: 0, y: 0, width: 1000, height: 800 },
-    });
-
-    const manager = new ScreenCaptureManager({
-      desktopCapturer: { getSources: getSources as never },
-      screen: {
-        getPrimaryDisplay: () => ({ id: 1 } as never),
-        getDisplayMatching: () => ({ id: 1 } as never),
-        getAllDisplays: () => ([{ id: 1 }] as never),
-      },
-      getMainWindow: () => ({
-        isDestroyed: () => false,
-        isVisible: () => true,
-        setOpacity,
-        getBounds: () => ({ x: 800, y: 400, width: 500, height: 270 }),
-      }),
-      detectWindow,
-      excludePid: 9999,
-    });
-
-    expect(manager.isConsentGranted()).toBe(false);
-    const blockedWindow = await manager.getActiveExternalWindow();
-    expect(blockedWindow.available).toBe(false);
-    await expect(manager.captureContext()).rejects.toThrow(/explicit user opt-in/i);
-    expect(getSources).not.toHaveBeenCalled();
-
-    // Opt in -> captures screenshot cleanly & hides own window opacity briefly
-    expect(manager.setConsent(true)).toEqual({ enabled: true });
-    const snapshot = await manager.captureContext();
-    expect(snapshot.permissionGranted).toBe(true);
-    expect(snapshot.activeWindow.appName).toBe('Visual Studio Code');
-    expect(snapshot.screenshot?.mimeType).toBe('image/jpeg');
-    expect(snapshot.screenshot?.imageBase64).toBe(Buffer.from('fake-jpeg-bytes').toString('base64'));
-    expect(setOpacity).toHaveBeenNthCalledWith(1, 0);
-    expect(setOpacity).toHaveBeenNthCalledWith(2, 1);
-
-    // Disable -> immediately blocks capture again
-    expect(manager.setConsent(false)).toEqual({ enabled: false });
-    await expect(manager.captureContext()).rejects.toThrow(/disabled/i);
-  });
-
-  it('enforces maximum screenshot byte limit cleanly', async () => {
-    const oversizedBuf = Buffer.alloc(1500, 0xaa);
-    const mockBigImage = {
-      getSize: () => ({ width: 1280, height: 720 }),
-      resize: () => mockBigImage,
-      toJPEG: () => oversizedBuf,
-    };
-
-    const manager = new ScreenCaptureManager({
-      desktopCapturer: {
-        getSources: vi.fn().mockResolvedValue([
-          { id: 'screen:1:0', display_id: '1', name: 'Screen 1', thumbnail: mockBigImage },
-        ]) as never,
-      },
-      screen: {
-        getPrimaryDisplay: () => ({ id: 1 } as never),
-        getDisplayMatching: () => ({ id: 1 } as never),
-        getAllDisplays: () => ([{ id: 1 }] as never),
-      },
-      getMainWindow: () => null,
-      detectWindow: vi.fn().mockResolvedValue({
-        available: true,
-        appName: 'Google Chrome',
-        processName: 'chrome',
-        windowTitle: 'Stack Overflow',
-        appType: 'browser',
-      }),
-      maxBytes: 1000,
-    });
-
-    manager.setConsent(true);
-    await expect(manager.captureContext()).rejects.toThrow(/exceeds maximum allowed limit/i);
   });
 
   it('resolves explicit app queries like Notepad with HWND + PID and lists multiple windows cleanly', () => {
@@ -324,35 +226,7 @@ describe('Desktop Context & ScreenCaptureManager (Stage 2)', () => {
     expect(missingTools.unavailableReason).toMatch(/wmctrl or xdotool/i);
   });
 
-  it('[Simulated] enforces macOS Screen Recording permission denial in ScreenCaptureManager & strict windowId digest invalidation', async () => {
-    const getSources = vi.fn();
-    const manager = new ScreenCaptureManager({
-      desktopCapturer: { getSources } as never,
-      screen: {
-        getPrimaryDisplay: () => ({ id: 1 } as never),
-        getDisplayMatching: () => ({ id: 1 } as never),
-        getAllDisplays: () => ([{ id: 1 }] as never),
-      },
-      getMainWindow: () => null,
-      detectWindow: vi.fn().mockResolvedValue({
-        available: true,
-        appName: 'TextEdit',
-        processName: 'TextEdit',
-        windowTitle: 'Untitled',
-        appType: 'document',
-        pid: 501,
-        windowId: '98241',
-      }),
-      getScreenPermissionStatus: () => 'denied',
-    });
-
-    manager.setConsent(true);
-    const snapshot = await manager.captureContext({ includeScreenshot: true });
-    expect(snapshot.permissionGranted).toBe(true);
-    expect(snapshot.screenshot).toBeUndefined();
-    expect(snapshot.captureError).toMatch(/Screen Recording permission is denied/i);
-    expect(getSources).not.toHaveBeenCalled();
-
+  it('uses strict windowId verification for action-sequence targets', () => {
     // Strict windowId digest & target-window verification
     const winA = {
       available: true,
@@ -374,4 +248,5 @@ describe('Desktop Context & ScreenCaptureManager (Stage 2)', () => {
     const tampered = { ...seq, targetWindow: { ...seq.targetWindow, windowId: '98242' } };
     expect(computeSequenceDigest(tampered)).not.toBe(seq.sequenceDigest);
   });
+
 });

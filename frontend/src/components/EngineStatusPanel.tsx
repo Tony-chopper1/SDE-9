@@ -20,7 +20,13 @@ export const EngineStatusPanel: React.FC<EngineStatusPanelProps> = ({ status }) 
   const backendStatus = status?.backendStatus ?? 'unknown';
 
   // Determine Engine display & indicator
-  const displayEngine = engineName || 'Not reported';
+  const displayEngine =
+    engineName ||
+    (backendStatus === 'checking'
+      ? 'Starting…'
+      : backendStatus === 'offline'
+        ? 'Offline'
+        : 'Not reported');
   let engineDotClass = 'dot-neutral';
   if (backendStatus === 'online' && engineName) {
     engineDotClass = 'dot-green';

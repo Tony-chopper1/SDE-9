@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { MicPermissionState, RecordingState } from '../types/speech';
+import { RecordingState } from '../types/speech';
 import { ActionPlan, ApprovalRequest } from '../types/workflow';
 import {
   ActionStepExecutionStatus,
@@ -8,7 +8,7 @@ import {
   ExternalWindowInfo,
   SequenceExecutionState,
 } from '../types/desktop';
-import { TTSProviderKind } from '../hooks/useSpeechOutput';
+import { LiveScreenShareStatus } from '../hooks/useLiveScreenShare';
 import { PixelAssistantDock, PixelDockState } from './PixelAssistantDock';
 
 interface DocumentPictureInPictureApi {
@@ -20,10 +20,17 @@ interface WindowWithDocPiP extends Window {
   documentPictureInPicture?: DocumentPictureInPictureApi;
 }
 
+export interface PendingFileDeleteRequest {
+  deleteToken: string;
+  resolvedPath: string;
+  targetKind: 'file' | 'folder';
+  message: string;
+  itemCount?: number;
+}
+
 export interface MiniHudOverlayProps {
   isOpen: boolean;
   recordingState: RecordingState;
-  micPermission?: MicPermissionState;
   micAmplitude?: number;
   liveText: string;
   latestConfidence?: number;
@@ -31,24 +38,28 @@ export interface MiniHudOverlayProps {
   activePlan?: ActionPlan | null;
   pendingApproval?: ApprovalRequest | null;
   isScreenContextEnabled: boolean;
+  screenCaptureStatus?: LiveScreenShareStatus;
+  screenCaptureError?: string | null;
   activeAppName?: string | null;
   contextIssue?: string | null;
   suggestedSolution?: string | null;
   hasRetryableCommand?: boolean;
   voiceReplyEnabled: boolean;
   isSpeaking?: boolean;
-  ttsProvider?: TTSProviderKind;
   isMockMode?: boolean;
   errorMessage?: string;
   isSubmittingCommand?: boolean;
+  onCancelCommand?: () => void;
   onToggleMic: () => void;
   onToggleVoiceReply: () => void;
   onStopSpeaking?: () => void;
-  onReadAloud?: () => void;
   onToggleScreenContext: () => void;
   onSubmitCommand: (text: string) => void;
   onRetryLastCommand?: () => void;
   onClearConversation?: () => void;
+  wakeWordEnabled?: boolean;
+  onToggleWakeWord?: () => void;
+  wakeActivationSeq?: number;
   onApprove?: (requestId: string) => void;
   onReject?: (requestId: string) => void;
   onOpenApprovalDetails?: () => void;
@@ -62,6 +73,8 @@ export interface MiniHudOverlayProps {
   onRejectDesktopSequence?: () => void;
   onCancelDesktopSequence?: () => void;
   onEmergencyStopDesktopActions?: () => void;
+  pendingFileDelete?: PendingFileDeleteRequest | null;
+  onConfirmFileDelete?: (approve: boolean) => void;
   onExpandToStudio: () => void;
   onCloseHud: () => void;
 }
@@ -69,7 +82,6 @@ export interface MiniHudOverlayProps {
 export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
   isOpen,
   recordingState,
-  micPermission = 'prompt',
   micAmplitude = 0,
   liveText,
   latestConfidence,
@@ -77,24 +89,28 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
   activePlan = null,
   pendingApproval = null,
   isScreenContextEnabled,
-  activeAppName = null,
+  screenCaptureStatus = 'off',
+  screenCaptureError = null,
+  activeAppName: _activeAppName = null,
   contextIssue = null,
   suggestedSolution = null,
   hasRetryableCommand = false,
   voiceReplyEnabled,
   isSpeaking = false,
-  ttsProvider = 'idle',
   isMockMode = false,
   errorMessage = '',
   isSubmittingCommand = false,
+  onCancelCommand,
   onToggleMic,
   onToggleVoiceReply,
   onStopSpeaking,
-  onReadAloud,
   onToggleScreenContext,
   onSubmitCommand,
   onRetryLastCommand,
   onClearConversation,
+  wakeWordEnabled = false,
+  onToggleWakeWord,
+  wakeActivationSeq = 0,
   onApprove,
   onReject,
   onOpenApprovalDetails,
@@ -108,12 +124,24 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
   onRejectDesktopSequence,
   onCancelDesktopSequence,
   onEmergencyStopDesktopActions,
+  pendingFileDelete = null,
+  onConfirmFileDelete,
   onExpandToStudio,
   onCloseHud,
 }) => {
-  const [isCollapsed, setIsCollapsed] = useState(false);
+  const supportsCompactOrb =
+    typeof window !== 'undefined' && Boolean(window.desktopAPI?.setCompactOrbMode);
+  // In compact desktop mode start collapsed as Pixel Dock only; wake/speech/click expands the glass transcript box.
+  const [isOrbOnly, setIsOrbOnly] = useState<boolean>(() => supportsCompactOrb);
   const [promptInput, setPromptInput] = useState('');
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [dockPlacement, setDockPlacement] = useState<{
+    vertical: 'below' | 'above';
+    horizontal: 'left' | 'center' | 'right';
+  }>({ vertical: 'below', horizontal: 'center' });
+  const promptInputRef = useRef<HTMLInputElement | null>(null);
+  const suppressNextOrbClickRef = useRef<boolean>(false);
+  const lastXKeyTimeRef = useRef<number>(0);
   const dragStartRef = useRef<{
     mouseX: number;
     mouseY: number;
@@ -121,6 +149,8 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
     lastScreenY: number;
     origX: number;
     origY: number;
+    movedDistance: number;
+    ignoreButtons: boolean;
   } | null>(null);
 
   // Document Picture-in-Picture desktop float host window state
@@ -147,15 +177,97 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
     if (!isOpen) {
       closePipWindow();
       setDragOffset({ x: 0, y: 0 });
-      setIsCollapsed(false);
+      setIsOrbOnly(false);
     }
   }, [isOpen, closePipWindow]);
 
   useEffect(() => {
-    if (isDesktopApp && isOpen && window.desktopAPI?.setMiniHudExpanded) {
-      void window.desktopAPI.setMiniHudExpanded(!isCollapsed).catch(() => {});
+    if (!isOpen || !isDesktopApp || !window.desktopAPI?.setCompactOrbMode) return;
+    void window.desktopAPI.setCompactOrbMode(isOrbOnly).catch(() => {});
+  }, [isOpen, isDesktopApp, isOrbOnly]);
+
+  useEffect(() => {
+    if (!isOpen || !isDesktopApp || !window.desktopAPI?.onDockPlacementChanged) return;
+    return window.desktopAPI.onDockPlacementChanged((next) => {
+      setDockPlacement(next);
+    });
+  }, [isOpen, isDesktopApp]);
+
+  // Expand pill automatically on wake word, mic capture, thinking, speaking, or approvals
+  useEffect(() => {
+    if (wakeActivationSeq > 0) {
+      setIsOrbOnly(false);
     }
-  }, [isCollapsed, isDesktopApp, isOpen]);
+  }, [wakeActivationSeq]);
+
+  const isBusyOrActive =
+    recordingState === 'recording' ||
+    recordingState === 'paused' ||
+    isSubmittingCommand ||
+    isSpeaking ||
+    Boolean(pendingFileDelete) ||
+    Boolean(pendingApproval && pendingApproval.status === 'PENDING') ||
+    Boolean(desktopActionSequence && desktopActionState !== 'idle');
+
+  useEffect(() => {
+    if (isBusyOrActive) {
+      setIsOrbOnly(false);
+    }
+  }, [isBusyOrActive]);
+
+  // Return automatically to compact Pixel Dock after idle inactivity when nothing is happening
+  useEffect(() => {
+    if (!isOpen || !supportsCompactOrb || isOrbOnly || isBusyOrActive || promptInput.trim()) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (document.activeElement !== promptInputRef.current) {
+        setIsOrbOnly(true);
+      }
+    }, 6500);
+    return () => clearTimeout(timer);
+  }, [
+    isOpen,
+    supportsCompactOrb,
+    isOrbOnly,
+    isBusyOrActive,
+    promptInput,
+    assistantReply,
+    liveText,
+    errorMessage,
+  ]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleDoubleXReset = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.key.toLowerCase() !== 'x') {
+        return;
+      }
+      const targetEl = (e.target as HTMLElement | null) ?? (document.activeElement as HTMLElement | null);
+      if (
+        targetEl &&
+        (targetEl.tagName === 'INPUT' ||
+          targetEl.tagName === 'TEXTAREA' ||
+          targetEl.tagName === 'SELECT' ||
+          targetEl.isContentEditable)
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastXKeyTimeRef.current <= 650) {
+        lastXKeyTimeRef.current = 0;
+        setDragOffset({ x: 0, y: 0 });
+        setDockPlacement({ vertical: 'below', horizontal: 'center' });
+        if (typeof window !== 'undefined' && window.desktopAPI?.resetHudPosition) {
+          void window.desktopAPI.resetHudPosition().catch(() => {});
+        }
+      } else {
+        lastXKeyTimeRef.current = now;
+      }
+    };
+    window.addEventListener('keydown', handleDoubleXReset);
+    return () => window.removeEventListener('keydown', handleDoubleXReset);
+  }, [isOpen]);
 
   useEffect(() => {
     return () => {
@@ -219,10 +331,17 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
     }
   }, [closePipWindow]);
 
-  const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button, input, form, select, a')) return;
+  const startWindowDrag = (
+    e: React.PointerEvent<HTMLElement>,
+    ignoreChildButtons: boolean
+  ) => {
+    const targetEl = e.target as HTMLElement;
+    if (ignoreChildButtons && targetEl.closest('button')) return;
+    if (targetEl.closest('.pixel-dock-btn, .mini-hud-ctrl-btn')) return;
+
     const initScreenX = Number.isFinite(e.screenX) ? e.screenX : e.clientX;
     const initScreenY = Number.isFinite(e.screenY) ? e.screenY : e.clientY;
+    suppressNextOrbClickRef.current = false;
     dragStartRef.current = {
       mouseX: e.clientX,
       mouseY: e.clientY,
@@ -230,10 +349,22 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
       lastScreenY: Number.isFinite(initScreenY) ? initScreenY : 0,
       origX: dragOffset.x,
       origY: dragOffset.y,
+      movedDistance: 0,
+      ignoreButtons: ignoreChildButtons,
     };
 
     const handleMove = (moveEvt: PointerEvent) => {
       if (!dragStartRef.current) return;
+      const totalDx = moveEvt.clientX - dragStartRef.current.mouseX;
+      const totalDy = moveEvt.clientY - dragStartRef.current.mouseY;
+      dragStartRef.current.movedDistance = Math.max(
+        dragStartRef.current.movedDistance,
+        Math.hypot(totalDx, totalDy)
+      );
+      if (dragStartRef.current.movedDistance > 4) {
+        suppressNextOrbClickRef.current = true;
+      }
+
       if (isDesktopApp && window.desktopAPI) {
         const curX = Number.isFinite(moveEvt.screenX)
           ? moveEvt.screenX
@@ -258,19 +389,17 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
         }
         return;
       }
-      const dx = moveEvt.clientX - dragStartRef.current.mouseX;
-      const dy = moveEvt.clientY - dragStartRef.current.mouseY;
-      const maxDx =
-        typeof window !== 'undefined' && window.innerWidth > 0
-          ? Math.max(160, Math.round(window.innerWidth / 2 - 80))
-          : 480;
-      const maxDy =
-        typeof window !== 'undefined' && window.innerHeight > 0
-          ? Math.max(120, window.innerHeight - 100)
-          : 600;
-      setDragOffset({
-        x: Math.max(-maxDx, Math.min(maxDx, dragStartRef.current.origX + dx)),
-        y: Math.max(0, Math.min(maxDy, dragStartRef.current.origY + dy)),
+      const nextY = Math.max(-20, Math.min(window.innerHeight - 80, dragStartRef.current.origY + totalDy));
+      const nextX = Math.max(-Math.floor(window.innerWidth / 2) + 80, Math.min(Math.floor(window.innerWidth / 2) - 80, dragStartRef.current.origX + totalDx));
+      setDragOffset({ x: nextX, y: nextY });
+      setDockPlacement({
+        vertical: nextY > window.innerHeight * 0.48 ? 'above' : 'below',
+        horizontal:
+          nextX < -window.innerWidth * 0.25
+            ? 'left'
+            : nextX > window.innerWidth * 0.25
+              ? 'right'
+              : 'center',
       });
     };
 
@@ -282,6 +411,10 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
 
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
+  };
+
+  const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    startWindowDrag(e, true);
   };
 
   if (!isOpen) {
@@ -311,8 +444,6 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
     dockState = 'paused';
   } else if (isPlanning) {
     dockState = 'planning';
-  } else if (isSpeaking) {
-    dockState = 'speaking';
   } else if (isCapturing) {
     dockState = 'recording';
   }
@@ -330,13 +461,22 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
     statusHeadline = isScreenContextEnabled
       ? 'Planning · Reading screen...'
       : 'Planning workflow...';
-  } else if (isSpeaking) {
-    statusHeadline = 'Speaking...';
   } else if (isCapturing) {
     statusHeadline = isScreenContextEnabled
       ? 'Listening · Reading screen...'
       : 'Listening...';
   }
+
+  const screenCaptureLabel =
+    screenCaptureStatus === 'streaming'
+      ? 'SCREEN CAPTURE LIVE'
+      : screenCaptureStatus === 'connecting'
+        ? 'SCREEN CAPTURE STARTING'
+        : screenCaptureStatus === 'error'
+          ? 'SCREEN CAPTURE ERROR'
+          : screenCaptureStatus === 'fallback'
+            ? 'SCREEN CAPTURE UNAVAILABLE'
+            : 'SCREEN CAPTURE WAITING';
 
   const confidencePercent =
     typeof latestConfidence === 'number' && latestConfidence > 0
@@ -351,21 +491,61 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
     setPromptInput('');
   };
 
-  const handleResetDockPosition = () => {
-    if (isDesktopApp && window.desktopAPI?.resetDockPosition) {
-      void window.desktopAPI.resetDockPosition().catch(() => {});
+  const handleVoiceOrBargeClick = () => {
+    if (isSpeaking && onStopSpeaking) {
+      onStopSpeaking();
     } else {
-      setDragOffset({ x: 0, y: 0 });
+      onToggleVoiceReply();
     }
   };
 
-  const hasReadableContent = Boolean(assistantReply?.trim() || liveText?.trim());
+  const pixelDockNode = (
+    <div
+      className="mini-hud-pixel-anchor"
+      onPointerDown={(e) => {
+        startWindowDrag(e, false);
+      }}
+      title="Drag black Pixel Dock anywhere · Press X twice to reset to top-center"
+    >
+      <PixelAssistantDock
+        state={dockState}
+        amplitude={micAmplitude}
+        interactive={isOrbOnly}
+        onCoreClick={() => {
+          if (suppressNextOrbClickRef.current) {
+            suppressNextOrbClickRef.current = false;
+            return;
+          }
+          setIsOrbOnly((prev) => !prev);
+        }}
+        coreAriaLabel={
+          isOrbOnly ? 'Open Mini-HUD transcript bubble' : 'Toggle Mini-HUD transcript bubble'
+        }
+        micActive={isCapturing}
+        micLabel={
+          isCapturing
+            ? 'Stop or pause Mini-HUD microphone'
+            : isPaused
+              ? 'Resume Mini-HUD microphone'
+              : 'Start Mini-HUD microphone'
+        }
+        onToggleMic={onToggleMic}
+        voiceReplyEnabled={voiceReplyEnabled}
+        isSpeaking={isSpeaking}
+        onToggleVoiceReply={handleVoiceOrBargeClick}
+        isScreenContextEnabled={isScreenContextEnabled}
+        onToggleScreenContext={onToggleScreenContext}
+      />
+    </div>
+  );
 
   const hudMarkup = (
     <aside
-      className={`mini-hud-floating-dock is-top-center ${isCollapsed ? 'is-collapsed' : ''} ${
+      className={`mini-hud-floating-dock ${isOrbOnly ? 'is-orb-only' : ''} ${
         pipContainer ? 'is-pip-hosted' : ''
-      } ${isDesktopApp ? 'is-desktop-window' : ''}`}
+      } ${isDesktopApp ? 'is-desktop-window' : ''} is-place-${dockPlacement.vertical} is-align-${
+        dockPlacement.horizontal
+      }`}
       aria-label="Emerald Vortex Mini-HUD"
       style={
         pipContainer || isDesktopApp
@@ -373,56 +553,114 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
           : { transform: `translate3d(calc(-50% + ${dragOffset.x}px), ${dragOffset.y}px, 0)` }
       }
     >
-      {/* Top-Center Collapsible Black Pixel Assistant Dock */}
-      <PixelAssistantDock
-        dockState={dockState}
-        statusHeadline={statusHeadline}
-        recordingState={recordingState}
-        micPermission={micPermission}
-        micAmplitude={micAmplitude}
-        voiceReplyEnabled={voiceReplyEnabled}
-        isSpeaking={isSpeaking}
-        ttsProvider={ttsProvider}
-        isScreenContextEnabled={isScreenContextEnabled}
-        activeAppName={activeAppName}
-        hasReadableContent={hasReadableContent}
-        isCollapsed={isCollapsed}
-        isMockMode={isMockMode}
-        supportsDocPiP={supportsDocPiP}
-        isPipHosted={Boolean(pipContainer)}
-        onToggleMic={onToggleMic}
-        onToggleVoiceReply={onToggleVoiceReply}
-        onStopSpeaking={onStopSpeaking}
-        onToggleScreenContext={onToggleScreenContext}
-        onReadAloud={onReadAloud}
-        onToggleCollapse={() => setIsCollapsed((prev) => !prev)}
-        onTogglePip={handleToggleDesktopPopout}
-        onExpandToStudio={onExpandToStudio}
-        onCloseHud={onCloseHud}
-        onDragStart={handleHeaderPointerDown}
-        onResetPosition={handleResetDockPosition}
-      />
+      {dockPlacement.vertical === 'below' && pixelDockNode}
 
-      {/* Collapsible Glassmorphic Mini-HUD Transcript & Action Drawer */}
-      {!isCollapsed && (
+      {!isOrbOnly && (
         <div
-          className={`mini-hud-pill mini-hud-drawer ${hasActiveApproval ? 'is-awaiting-approval' : ''} ${
-            errorMessage ? 'is-error' : ''
-          }`}
+          className={`mini-hud-pill mini-hud-glass ${hasActiveApproval ? 'is-awaiting-approval' : ''} ${
+            isCapturing ? 'is-listening' : isPlanning ? 'is-planning' : isSpeaking ? 'is-speaking' : ''
+          } ${errorMessage ? 'is-error' : ''}`}
           role="region"
           aria-label="Mini-HUD live transcript bubble"
         >
+          {/* Header Bar */}
+          <div
+            className="mini-hud-pill-header"
+            onPointerDown={handleHeaderPointerDown}
+            title="Drag Mini-HUD"
+          >
+            <div className="mini-hud-status-group">
+              <div
+                className={`mini-hud-equalizer ${isCapturing ? 'is-active' : ''}`}
+                aria-hidden="true"
+              >
+                <span className="eq-bar" />
+                <span className="eq-bar" />
+                <span className="eq-bar" />
+                <span className="eq-bar" />
+              </div>
+              <div className="mini-hud-titles">
+                <div className="mini-hud-title-row">
+                  <span className="mini-hud-status-text">{statusHeadline}</span>
+                  {isMockMode && (
+                    <span className="mini-hud-demo-tag" aria-label="Mock demo mode active">
+                      DEMO
+                    </span>
+                  )}
+                </div>
+                <span className="mini-hud-subtitle">AcademiaAI // TONY Prism HUD</span>
+              </div>
+            </div>
+
+            <div className="mini-hud-window-controls">
+              {supportsDocPiP && (
+                <button
+                  type="button"
+                  className={`mini-hud-ctrl-btn ${pipContainer ? 'is-active' : ''}`}
+                  onClick={handleToggleDesktopPopout}
+                  aria-label={pipContainer ? 'Dock Mini-HUD back in window' : 'Pop out floating desktop window'}
+                  title={pipContainer ? 'Dock back in tab' : 'Float always-on-top over desktop'}
+                >
+                  <span aria-hidden="true">⧉</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="mini-hud-ctrl-btn"
+                onClick={() => setIsOrbOnly(true)}
+                aria-label="Minimize to pixel dock"
+                title="Collapse to pixel dock"
+              >
+                <span aria-hidden="true">—</span>
+              </button>
+              <button
+                type="button"
+                className="mini-hud-ctrl-btn"
+                onClick={onExpandToStudio}
+                aria-label="Expand to Full Studio"
+                title="Expand to full Console Studio"
+              >
+                <span aria-hidden="true">□</span>
+              </button>
+              <button
+                type="button"
+                className="mini-hud-ctrl-btn ctrl-close"
+                onClick={onCloseHud}
+                aria-label="Close Mini-HUD"
+                title="Return to Studio and close Mini-HUD"
+              >
+                <span aria-hidden="true">×</span>
+              </button>
+            </div>
+          </div>
 
           {/* Desktop Context Status Strip (Strict Privacy Indicator) */}
           <div className="mini-hud-context-strip" role="status" aria-label="Screen context privacy indicator">
             {isScreenContextEnabled ? (
               <div className="mini-hud-ctx-active">
-                <span className="mini-hud-ctx-badge is-on">SCREEN CONTEXT ACTIVE</span>
-                {activeAppName && (
-                  <span className="mini-hud-app-name" title={activeAppName}>
-                    {activeAppName}
-                  </span>
-                )}
+                <span
+                  className={`mini-hud-ctx-badge ${
+                    screenCaptureStatus === 'streaming'
+                      ? 'is-on'
+                      : screenCaptureStatus === 'error' || screenCaptureStatus === 'fallback'
+                        ? 'is-error'
+                        : 'is-pending'
+                  }`}
+                  title={screenCaptureError || 'Screen Context consent is enabled.'}
+                  aria-label={
+                    screenCaptureError
+                      ? `${screenCaptureLabel}: ${screenCaptureError}`
+                      : screenCaptureLabel
+                  }
+                >
+                  {screenCaptureLabel}
+                </span>
+                {(screenCaptureStatus === 'error' || screenCaptureStatus === 'fallback') &&
+                  screenCaptureError && (
+                    <span className="mini-hud-capture-error" title={screenCaptureError}>
+                      {screenCaptureError}
+                    </span>
+                  )}
                 <button
                   type="button"
                   className="mini-hud-ctx-disable-btn"
@@ -438,6 +676,17 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
             )}
 
             <div className="mini-hud-mini-actions">
+              {onToggleWakeWord && (
+                <button
+                  type="button"
+                  className={`mini-hud-meta-btn ${wakeWordEnabled ? 'is-wake-active' : ''}`}
+                  onClick={onToggleWakeWord}
+                  aria-label="Toggle Hey Tony wake word"
+                  title="Say 'Hey' or 'Tony' anytime to wake"
+                >
+                  {wakeWordEnabled ? 'Hey Tony ON' : 'Wake OFF'}
+                </button>
+              )}
               {hasRetryableCommand && onRetryLastCommand && (
                 <button
                   type="button"
@@ -481,8 +730,17 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
 
             {isSubmittingCommand && (
               <p className="mini-hud-thinking" role="status">
-                <span className="thinking-dot" aria-hidden="true" /> Analyzing{' '}
-                {isScreenContextEnabled && activeAppName ? `${activeAppName} context` : 'request'}...
+                <span className="thinking-dot" aria-hidden="true" /> Analyzing request...
+                {onCancelCommand && (
+                  <button
+                    type="button"
+                    className="mini-hud-cancel-btn"
+                    onClick={onCancelCommand}
+                    aria-label="Cancel the current request"
+                  >
+                    Cancel
+                  </button>
+                )}
               </p>
             )}
 
@@ -622,6 +880,42 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
               </div>
             )}
 
+          {/* File / Folder Delete Explicit Permission Gate */}
+          {pendingFileDelete && (
+            <div
+              className="mini-hud-desktop-action-bar"
+              role="region"
+              aria-label="Confirm file or folder deletion"
+            >
+              <div className="mini-hud-approval-meta">
+                <span className="mini-hud-approval-level">DELETE PERMISSION</span>
+                <span className="mini-hud-approval-tool">{pendingFileDelete.message}</span>
+              </div>
+              <div className="mini-hud-approval-actions">
+                {onConfirmFileDelete && (
+                  <>
+                    <button
+                      type="button"
+                      className="mini-hud-appr-btn btn-reject"
+                      onClick={() => onConfirmFileDelete(true)}
+                      aria-label="Approve permanent delete"
+                    >
+                      Approve Delete
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-hud-appr-btn btn-details"
+                      onClick={() => onConfirmFileDelete(false)}
+                      aria-label="Cancel file delete"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Inline Safety Approval Bar when pendingApproval exists */}
           {hasActiveApproval && pendingApproval && (
             <div
@@ -675,13 +969,19 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
           {/* Quick Inline Command Prompt */}
           <form className="mini-hud-prompt-form" onSubmit={handleSubmit}>
             <input
+              ref={promptInputRef}
               type="text"
               className="mini-hud-prompt-input"
               value={promptInput}
               onChange={(e) => setPromptInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && isSubmittingCommand && onCancelCommand) {
+                  e.preventDefault();
+                  onCancelCommand();
+                }
+              }}
               placeholder="Ask anything..."
               aria-label="Mini-HUD command prompt"
-              disabled={isSubmittingCommand}
             />
             <button
               type="submit"
@@ -693,14 +993,14 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
             </button>
           </form>
 
-          {/* Bottom Flowing Auroral Sine-Wave Ribbon */}
+          {/* Bottom flowing silver voice-activity ribbon */}
           <div
-            className={`mini-hud-ribbon-wrap ${isCapturing || isSpeaking ? 'is-live-wave' : ''}`}
+            className={`mini-hud-ribbon-wrap ${isCapturing || isSpeaking || isPlanning ? 'is-live-wave' : ''}`}
             aria-hidden="true"
           >
             <svg
               className={`mini-hud-ribbon-svg ${
-                hasActiveApproval ? 'ribbon-amber' : errorMessage ? 'ribbon-rose' : 'ribbon-emerald'
+                hasActiveApproval ? 'ribbon-amber' : errorMessage ? 'ribbon-rose' : 'ribbon-prism'
               }`}
               viewBox="0 0 360 28"
               preserveAspectRatio="none"
@@ -708,9 +1008,9 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
               <defs>
                 <linearGradient id="mini-ribbon-grad" x1="0%" y1="0%" x2="100%" y2="0%">
                   <stop offset="0%" stopColor="currentColor" stopOpacity="0.18" />
-                  <stop offset="32%" stopColor="#6ee7b7" stopOpacity="0.96" />
-                  <stop offset="68%" stopColor="currentColor" stopOpacity="0.95" />
-                  <stop offset="100%" stopColor="#2dd4bf" stopOpacity="0.45" />
+                  <stop offset="32%" stopColor="#e5e7eb" stopOpacity="0.96" />
+                  <stop offset="68%" stopColor="#9ca3af" stopOpacity="0.95" />
+                  <stop offset="100%" stopColor="#d1d5db" stopOpacity="0.45" />
                 </linearGradient>
               </defs>
               <path
@@ -740,7 +1040,7 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
                 className="ribbon-wave-tertiary"
                 d="M0 17 Q 30 11, 60 17 T 120 17 T 180 17 T 240 17 T 300 17 T 360 17"
                 fill="none"
-                stroke="#a7f3d0"
+                stroke="#e5e7eb"
                 strokeWidth="0.9"
                 strokeLinecap="round"
                 opacity="0.42"
@@ -749,6 +1049,8 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
           </div>
         </div>
       )}
+
+      {dockPlacement.vertical === 'above' && pixelDockNode}
     </aside>
   );
 

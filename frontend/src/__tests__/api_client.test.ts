@@ -87,6 +87,18 @@ describe('TypedVoicebotClient', () => {
       expect(result.data?.mock_mode).toBe(true);
     });
 
+    it('rejects a stalled health check instead of hanging forever', async () => {
+      vi.useFakeTimers();
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+        () => new Promise<Response>(() => {})
+      );
+
+      const pending = client.checkHealth();
+      const assertion = expect(pending).rejects.toThrow(/Health check timed out/);
+      await vi.advanceTimersByTimeAsync(5_001);
+      await assertion;
+    });
+
     it('throws error when health check fails with non-200 HTTP status', async () => {
       vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
         ok: false,
@@ -737,28 +749,42 @@ describe('TypedVoicebotClient', () => {
       });
     });
 
-    it('synthesizes neural TTS WAV audio and reads provider/voice headers', async () => {
-      const mockBlob = new Blob(['RIFF'], { type: 'audio/wav' });
-      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+    it('submits unified assistantTurn requests cleanly', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
         ok: true,
         status: 200,
-        headers: {
-          get: (name: string) =>
-            name === 'X-TTS-Provider' ? 'kokoro' : name === 'X-TTS-Voice' ? 'af_sky' : null,
-        },
-        blob: async () => mockBlob,
-      } as unknown as Response);
+        json: async () => ({
+          success: true,
+          data: {
+            session_id: 'sess-asst',
+            intent: 'open_url',
+            reply: 'Opening YouTube in Brave.',
+            speak_text: 'Opening YouTube in Brave.',
+            desktop_action: { type: 'open_url', app: 'brave', url: 'https://www.youtube.com' },
+            annotations: [],
+          },
+          timestamp: 1730000000,
+        }),
+      } as Response);
 
-      const res = await client.synthesizeSpeech({ text: 'Hello world', voice: 'af_sky', speed: 1.1 });
-      expect(fetchSpy).toHaveBeenCalledWith(`${mockBaseUrl}/tts/synthesize`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: 'Hello world', voice: 'af_sky', speed: 1.1 }),
-        signal: undefined,
+      const res = await client.assistantTurn({
+        session_id: 'sess-asst',
+        user_text: 'open youtube in brave',
       });
-      expect(res.provider).toBe('kokoro');
-      expect(res.voice).toBe('af_sky');
-      expect(res.audioBlob).toBe(mockBlob);
+      expect(res.data?.intent).toBe('open_url');
+      expect(res.data?.desktop_action?.app).toBe('brave');
+    });
+
+    it('synthesizes WAV speech blob via POST /tts/synthesize', async () => {
+      const mockBlob = new Blob(['RIFF\x00\x00\x00\x00WAVE'], { type: 'audio/wav' });
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        blob: async () => mockBlob,
+      } as Response);
+
+      const blob = await client.synthesizeSpeech('Hello, opening YouTube.');
+      expect(blob.size).toBeGreaterThan(0);
     });
   });
 });

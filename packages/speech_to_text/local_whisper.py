@@ -22,7 +22,6 @@ import os
 import shutil
 import struct
 import subprocess
-import threading
 import wave
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -150,10 +149,6 @@ def _decode_with_pyav(audio_bytes: bytes, container_format: Optional[str]) -> Op
         resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
         pcm_out = bytearray()
         with av.open(buf, mode="r", **open_kwargs) as container:
-            streams = getattr(container, "streams", None)
-            audio_streams = getattr(streams, "audio", None) if streams is not None else None
-            if audio_streams is not None and len(audio_streams) == 0:
-                return b"", 16000, 1
             for frame in container.decode(audio=0):
                 resampled_frames = resampler.resample(frame)
                 if not isinstance(resampled_frames, list):
@@ -357,16 +352,6 @@ def calibrate_whisper_confidence(
     return round(min(0.99, max(0.05, score)), 2)
 
 
-def _is_silence_pcm(pcm_bytes: bytes) -> bool:
-    """Return True when 16-bit s16le PCM bytes contain zero-amplitude digital silence."""
-    sample_count = len(pcm_bytes) // 2
-    if sample_count <= 0:
-        return True
-    samples = array.array("h")
-    samples.frombytes(pcm_bytes[: sample_count * 2])
-    return not any(samples)
-
-
 class LocalOpenWhisperTranscriber:
     """Free offline speech-to-text transcriber backed by local OpenWhisper (`faster-whisper` / `whisper`).
 
@@ -390,58 +375,51 @@ class LocalOpenWhisperTranscriber:
         self._model: Optional[Any] = model
         self._backend_kind: Optional[str] = "custom" if model is not None else None
         self._model_loader = model_loader
-        self._model_lock = threading.RLock()
 
     def _ensure_model(self) -> Tuple[Any, str]:
-        """Thread-safely lazy-load local `faster-whisper` or `openai-whisper` model once."""
-        with self._model_lock:
-            if self._model is not None:
-                return self._model, (self._backend_kind or "custom")
+        """Lazily load local `faster-whisper` or `openai-whisper` model once."""
+        if self._model is not None:
+            return self._model, (self._backend_kind or "custom")
 
-            if self._model_loader is not None:
-                loaded_model, kind = self._model_loader(self.config)
-                self._model = loaded_model
-                self._backend_kind = kind
-                return loaded_model, kind
+        if self._model_loader is not None:
+            loaded_model, kind = self._model_loader(self.config)
+            self._model = loaded_model
+            self._backend_kind = kind
+            return loaded_model, kind
 
-            try:
-                fw_mod = importlib.import_module("faster_whisper")
-                WhisperModel = fw_mod.WhisperModel
-                self._model = WhisperModel(
-                    self.config.model_size,
-                    device=self.config.device,
-                    compute_type=self.config.compute_type,
-                )
-                self._backend_kind = "faster_whisper"
-                return self._model, self._backend_kind
-            except ImportError:
-                pass
+        try:
+            fw_mod = importlib.import_module("faster_whisper")
+            WhisperModel = fw_mod.WhisperModel
+            self._model = WhisperModel(
+                self.config.model_size,
+                device=self.config.device,
+                compute_type=self.config.compute_type,
+            )
+            self._backend_kind = "faster_whisper"
+            return self._model, self._backend_kind
+        except ImportError:
+            pass
 
-            try:
-                oai_whisper = importlib.import_module("whisper")
-                self._model = oai_whisper.load_model(
-                    self.config.model_size,
-                    device=self.config.device,
-                )
-                self._backend_kind = "openai_whisper"
-                return self._model, self._backend_kind
-            except ImportError as exc:
-                raise STTProviderError(
-                    "Local OpenWhisper runtime is not installed. Install `faster-whisper` "
-                    "or `openai-whisper` (and set MOCK_MODE=true for offline tests).",
-                    provider_name=self.provider_name,
-                    details={
-                        "model_size": self.config.model_size,
-                        "device": self.config.device,
-                        "compute_type": self.config.compute_type,
-                    },
-                    original_exception=exc,
-                ) from exc
-
-    def warmup(self) -> bool:
-        """Public thread-safe warmup to pre-load Whisper model weights once in memory."""
-        model, _kind = self._ensure_model()
-        return model is not None
+        try:
+            oai_whisper = importlib.import_module("whisper")
+            self._model = oai_whisper.load_model(
+                self.config.model_size,
+                device=self.config.device,
+            )
+            self._backend_kind = "openai_whisper"
+            return self._model, self._backend_kind
+        except ImportError as exc:
+            raise STTProviderError(
+                "Local OpenWhisper runtime is not installed. Install `faster-whisper` "
+                "or `openai-whisper` (and set MOCK_MODE=true for offline tests).",
+                provider_name=self.provider_name,
+                details={
+                    "model_size": self.config.model_size,
+                    "device": self.config.device,
+                    "compute_type": self.config.compute_type,
+                },
+                original_exception=exc,
+            ) from exc
 
     def _run_model_inference(
         self,
@@ -526,18 +504,12 @@ class LocalOpenWhisperTranscriber:
             if not pcm_bytes:
                 return []
 
-            frame_bytes = 2 * max(1, decoded_ch)
-            aligned_len = (len(pcm_bytes) // frame_bytes) * frame_bytes
-            if aligned_len == 0:
-                return []
-            pcm_bytes = pcm_bytes[:aligned_len]
-
             normalized_pcm = self.preprocessor.process(
                 pcm_bytes,
                 source_sample_rate=decoded_sr,
                 channels=decoded_ch,
             )
-            if not normalized_pcm or _is_silence_pcm(normalized_pcm):
+            if not normalized_pcm:
                 return []
 
             samples = pcm_s16le_to_float32_samples(normalized_pcm)

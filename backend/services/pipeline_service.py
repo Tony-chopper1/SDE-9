@@ -1,4 +1,3 @@
-
 """
 SDK-9 Week 3 - Integrated Pipeline Service.
 
@@ -14,6 +13,7 @@ from uuid import UUID
 
 from backend.schemas.events import EventCreate
 from backend.services.event_service import event_service
+from backend.services.stt_service import STTProviderConfig, stt_service
 from backend.services.workflow_service import workflow_service
 from packages.agentic_workflow import ToolRegistry
 from packages.audio import AudioConfig, AudioFrame, MockVAD
@@ -21,9 +21,11 @@ from packages.context_reasoning import (
     ContextManager,
     HybridLLMRouter,
     MockReasoningService,
-    ReasoningResult,
+    OllamaLLMClient,
+    CloudLLMClient,
 )
 from packages.speech_to_text import FakeTranscriberService
+from packages.speech_to_text.models import TranscriptSegment
 
 
 class PipelineService:
@@ -33,52 +35,7 @@ class PipelineService:
         self.audio_config = AudioConfig()
         self.transcriber = FakeTranscriberService()
         self.reasoning_service = MockReasoningService()
-        self.reasoning_router: HybridLLMRouter | None = None
         self.tool_registry: ToolRegistry = workflow_service.tool_registry
-
-    @staticmethod
-    def _is_mock_mode() -> bool:
-        return os.getenv("MOCK_MODE", "true").strip().lower() in {
-            "1", "true", "yes", "on"
-        }
-
-    def _get_reasoning_result(
-        self, transcript: str, context: Any
-    ) -> Tuple[ReasoningResult, Dict[str, Any] | None]:
-        """Use deterministic mock reasoning or the configured hybrid LLM router."""
-        if self._is_mock_mode():
-            return self.reasoning_service.reason(context), None
-
-        if self.reasoning_router is None:
-            self.reasoning_router = HybridLLMRouter.from_env()
-
-        outcome = self.reasoning_router.complete_with_metadata(
-            prompt=f"Respond helpfully to the user's request:\n{transcript}",
-            query=transcript,
-            timeout=30.0,
-        )
-
-        result = ReasoningResult(
-            intent="GENERAL_CONVERSATION",
-            requires_tool=False,
-            planned_tool_name=None,
-            tool_parameters=None,
-            direct_response=outcome.content,
-            confidence=0.85,
-            reasoning_steps=[
-                "Generated a conversational response using the hybrid LLM router.",
-                f"Selected provider: {outcome.provider_used}.",
-                f"Routing reason: {outcome.route_reason}.",
-            ],
-        )
-
-        routing_metadata = {
-            "provider": outcome.provider_used,
-            "model": outcome.model_name,
-            "route_reason": outcome.route_reason,
-            "complexity": outcome.complexity,
-        }
-        return result, routing_metadata
 
     def _run_pipeline_stages(
         self,
@@ -123,11 +80,11 @@ class PipelineService:
         )
         vad_result = vad.process_frame(frame)
 
+        is_mock_mode = os.getenv("MOCK_MODE", "true").strip().lower() in {"true", "1", "yes"}
+
         # 2. Speech-to-Text
         transcript_segments = []
         if transcript_override is not None:
-            from packages.speech_to_text.models import TranscriptSegment
-
             transcript = transcript_override.strip()
             transcript_segments = [
                 TranscriptSegment(
@@ -139,6 +96,18 @@ class PipelineService:
                     is_final=True,
                     language="en",
                 )
+            ]
+        elif not is_mock_mode:
+            stt_res = stt_service.transcribe_audio(
+                audio_bytes=audio_data,
+                mime_type="audio/wav",
+                phrase_index=phrase_index,
+                config=STTProviderConfig.from_env(),
+            )
+            transcript = str(stt_res.get("text") or "").strip() or "No speech detected"
+            transcript_segments = [
+                TranscriptSegment.model_validate(seg)
+                for seg in (stt_res.get("segments") or [])
             ]
         else:
             if vad_result.is_speech:
@@ -166,9 +135,20 @@ class PipelineService:
         # 3. Context and Reasoning
         context_manager = ContextManager(session_id=str(session_id))
         context_manager.update_user_query(transcript)
-        reasoning_result, routing_metadata = self._get_reasoning_result(
-            transcript, context_manager.get_context()
-        )
+        reasoning_result = self.reasoning_service.reason(context_manager.get_context())
+
+        if not is_mock_mode and not reasoning_result.requires_tool:
+            llm_router = HybridLLMRouter(
+                ollama_client=OllamaLLMClient(json_mode=False, temperature=0.3),
+                cloud_client=CloudLLMClient(json_mode=False, temperature=0.3),
+                mock_mode=False,
+                fallback_to_mock=True,
+            )
+            outcome = llm_router.complete_with_metadata(transcript, timeout=20.0, query=transcript)
+            if outcome.provider_used != "mock" and outcome.content.strip():
+                reasoning_result = reasoning_result.model_copy(
+                    update={"direct_response": outcome.content.strip()}
+                )
 
         # 4. Agentic Workflow policy evaluation, safety gate & execution
         bridge_result, workflow_events = workflow_service.run_reasoning_workflow(
@@ -191,8 +171,7 @@ class PipelineService:
             "executed": bridge_result.executed,
             "plan_id": plan.plan_id if plan else None,
             "plan_status": (
-                plan.status.value if plan and hasattr(plan.status, "value")
-                else (str(plan.status) if plan else None)
+                plan.status.value if plan and hasattr(plan.status, "value") else (str(plan.status) if plan else None)
             ),
             "request_id": req.request_id if req else None,
             "steps": bridge_result.steps_summary,
@@ -205,7 +184,7 @@ class PipelineService:
         response_data: Dict[str, Any] = {
             "session_id": str(session_id),
             "correlation_id": correlation_id,
-            "mock_mode": self._is_mock_mode(),
+            "mock_mode": is_mock_mode,
             "audio": {
                 "received_bytes": len(audio_data),
                 "frame_bytes": frame_size,
@@ -227,7 +206,6 @@ class PipelineService:
                 "direct_response": reasoning_result.direct_response,
                 "confidence": reasoning_result.confidence,
             },
-            "routing": routing_metadata,
             "workflow": workflow_payload,
         }
         return response_data, pending_events

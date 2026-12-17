@@ -580,59 +580,18 @@ class MockToolExecutor:
         }
         if tool_name not in handlers:
             # If tool is registered in the external registry (permission already enforced by caller),
-            # return a deterministic mock result to simulate delegated execution offline.
+            # return a mock success result to simulate delegated execution.
             if self.registry is not None and self.registry.is_registered(tool_name):
-                return self._dispatch_registry_mock(tool_name, parameters)
+                return {
+                    "tool": tool_name,
+                    "status": "simulated_success",
+                    "note": "Executed via registry delegation (mock)",
+                }
             raise ValueError(
                 f"Unknown tool '{tool_name}'. "
                 f"Registered tools: ['file.search', 'calc.evaluate']"
             )
         return handlers[tool_name](parameters)
-
-    def _dispatch_registry_mock(self, tool_name: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
-        """Deterministic offline mock responses for registry-registered desktop, file, media, and coding tools."""
-        if tool_name == "code.generate":
-            lang = parameters.get("language", "python")
-            prompt = parameters.get("prompt", "")
-            return {
-                "tool": tool_name,
-                "status": "simulated_success",
-                "language": lang,
-                "generated_code": f"# Generated {lang} snippet for: {prompt}\ndef run():\n    return True\n",
-                "target_path": parameters.get("target_path"),
-            }
-        if tool_name in ("code.write_file", "file.write", "file.create"):
-            return {
-                "tool": tool_name,
-                "status": "simulated_success",
-                "path": parameters.get("path"),
-                "bytes_written": len(str(parameters.get("content", ""))),
-            }
-        if tool_name in ("file.open", "file.delete", "file.move"):
-            return {
-                "tool": tool_name,
-                "status": "simulated_success",
-                "path": parameters.get("path") or parameters.get("destination"),
-            }
-        if tool_name == "code.execute":
-            return {
-                "tool": tool_name,
-                "status": "simulated_success",
-                "command": parameters.get("command"),
-                "exit_code": 0,
-                "stdout": f"[mock] executed: {parameters.get('command')}",
-            }
-        if tool_name.startswith("desktop.") or tool_name == "media.control":
-            return {
-                "tool": tool_name,
-                "status": "simulated_success",
-                "parameters": dict(parameters),
-            }
-        return {
-            "tool": tool_name,
-            "status": "simulated_success",
-            "note": "Executed via registry delegation (mock)",
-        }
 
     # ------------------------------------------------------------------
     # Harmless Tool Handlers

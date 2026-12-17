@@ -279,6 +279,8 @@ describe('App Component', () => {
       expect(screen.getByText('sdk-9-voicebot')).toBeTruthy();
     });
 
+    fireEvent.click(screen.getByRole('menuitem', { name: /Session History/i }));
+
     // Session should be visible in history list
     expect(screen.getByText('Previously saved transcript test content.')).toBeTruthy();
 
@@ -292,10 +294,10 @@ describe('App Component', () => {
     expect(screen.getByText('Saved Session Transcript')).toBeTruthy();
 
     // Click back to live session
-    const backBtn = screen.getByRole('button', { name: /Return to live recording view/i });
+    const backBtn = screen.getByRole('button', { name: /Close selected transcript preview/i });
     fireEvent.click(backBtn);
 
-    expect(screen.getByText('Transcript Timeline')).toBeTruthy();
+    expect(screen.getByText('Select a saved session')).toBeTruthy();
   });
 
   it('allows deleting a session after confirmation', async () => {
@@ -312,6 +314,8 @@ describe('App Component', () => {
 
     render(<App />);
 
+    fireEvent.click(screen.getByRole('menuitem', { name: /Session History/i }));
+
     expect(screen.getByText('Session to be deleted.')).toBeTruthy();
 
     const deleteBtn = screen.getByRole('button', {
@@ -326,13 +330,72 @@ describe('App Component', () => {
     });
   });
 
+  it('clears all saved recording history with one click', async () => {
+    const savedSessions = [
+      {
+        id: 'session-saved-1',
+        date: '10/31/2026, 10:00:00 AM',
+        transcript: 'First saved transcript.',
+      },
+      {
+        id: 'session-saved-2',
+        date: '10/31/2026, 11:00:00 AM',
+        transcript: 'Second saved transcript.',
+      },
+    ];
+    localStorageStore['academia-voice-history'] = JSON.stringify(savedSessions);
+    localStorageStore['echo-recording-history'] = JSON.stringify(savedSessions);
+    const confirmSpy = vi.spyOn(window, 'confirm');
+
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('menuitem', { name: /Session History/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('First saved transcript.')).toBeTruthy();
+    });
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /Recording session #1/i })
+    );
+    expect(screen.getByText('Saved Session Transcript')).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Delete all saved recording history' })
+    );
+
+    expect(confirmSpy).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(screen.queryByText('First saved transcript.')).toBeNull();
+      expect(screen.queryByText('Second saved transcript.')).toBeNull();
+      expect(screen.getByText('No previous recordings found.')).toBeTruthy();
+      expect(screen.queryByText('Saved Session Transcript')).toBeNull();
+    });
+    expect(localStorageStore['academia-voice-history']).toBe('[]');
+    expect(localStorageStore['echo-recording-history']).toBeUndefined();
+  });
+
   it('handles transcript download action', async () => {
+    localStorageStore['academia-voice-history'] = JSON.stringify([
+      {
+        id: 'session-download',
+        date: '10/31/2026, 12:00:00 PM',
+        transcript: 'Downloadable saved transcript.',
+      },
+    ]);
+
     render(<App />);
 
     const createObjectURLSpy = vi.fn().mockReturnValue('blob:mock-url');
     const revokeObjectURLSpy = vi.fn();
     window.URL.createObjectURL = createObjectURLSpy;
     window.URL.revokeObjectURL = revokeObjectURLSpy;
+
+    fireEvent.click(screen.getByRole('menuitem', { name: /Session History/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Downloadable saved transcript.')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Recording session #1/i }));
 
     const exportBtn = screen.getByRole('button', {
       name: /Download current transcript as text file/i,
@@ -350,12 +413,29 @@ describe('App Component', () => {
   it('allows navigating between workspace sidebar tabs', async () => {
     render(<App />);
 
+    expect(screen.getByRole('heading', { name: 'Recording Studio' })).toBeTruthy();
+
+    const transcriptsTab = screen.getByRole('menuitem', { name: /Live Transcripts/i });
+    fireEvent.click(transcriptsTab);
+
+    expect(transcriptsTab.getAttribute('aria-current')).toBe('page');
+    expect(screen.getByRole('heading', { name: 'Live Transcripts' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Live Transcript' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Start recording' })).toBeTruthy();
+    expect(screen.getByText('No transcripts yet')).toBeTruthy();
+    expect(screen.queryByText('AI Voice Co-Pilot initialized and ready for voice input.')).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Recording Studio' })).toBeNull();
+
     const historyTab = screen.getByRole('menuitem', { name: /Session History/i });
     fireEvent.click(historyTab);
 
     expect(historyTab.getAttribute('aria-current')).toBe('page');
     expect(screen.getByText('RECORDING HISTORY')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Select a saved session' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Recording Studio' })).toBeNull();
 
+    fireEvent.click(screen.getByRole('menuitem', { name: /Voice Studio/i }));
+    expect(screen.getByRole('heading', { name: 'Recording Studio' })).toBeTruthy();
     await waitFor(() => {
       expect(screen.getByText('sdk-9-voicebot')).toBeTruthy();
     });
@@ -372,6 +452,54 @@ describe('App Component', () => {
     await waitFor(() => {
       expect(screen.getByText('sdk-9-voicebot')).toBeTruthy();
     });
+  });
+
+  it('retries backend health when the backend starts after the renderer', async () => {
+    vi.useFakeTimers();
+    let healthAttempts = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as Request).url;
+      if (url.endsWith('/health')) {
+        healthAttempts += 1;
+        if (healthAttempts === 1) throw new Error('Backend is still starting');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: { status: 'healthy', service: 'sdk-9-voicebot', mock_mode: false },
+          }),
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({ session_id: 'test-session-uuid-1234', status: 'created' }),
+      } as Response;
+    });
+
+    try {
+      render(<App />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(healthAttempts).toBe(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+
+      expect(healthAttempts).toBe(2);
+      expect(screen.getByText('sdk-9-voicebot')).toBeTruthy();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
   });
 
   it('handles Pause, Resume, and Stop transitions in the UI', async () => {
@@ -459,16 +587,16 @@ describe('App Component', () => {
 
     // Default OFF
     expect(
-      screen.getByText('Screen context is disabled. Only spoken audio input is captured.')
+      screen.getByText(/No screen frames or application context are collected/i)
     ).toBeTruthy();
 
     const switchBtn = screen.getByRole('switch');
     fireEvent.click(switchBtn);
 
     // Now ON
-    expect(screen.getByText('MOCK DEMO')).toBeTruthy();
-    expect(screen.getByText('Visual Studio Code')).toBeTruthy();
-    expect(screen.getByText('app.py — SDK-9 Voicebot (Mock Context)')).toBeTruthy();
+    expect(screen.getByText('OBSERVATION UNAVAILABLE')).toBeTruthy();
+    expect(screen.getByText(/No simulated screen data is used/i)).toBeTruthy();
+    expect(screen.queryByText('Visual Studio Code')).toBeNull();
 
     await waitFor(() => {
       expect(screen.getByText('sdk-9-voicebot')).toBeTruthy();
@@ -591,6 +719,19 @@ describe('App Component', () => {
         })
       ).toBeTruthy();
     });
+  });
+
+  it('omits constant hands-free listening toggle and toggles single voice capture cleanly', async () => {
+    render(<App />);
+
+    expect(screen.queryByRole('button', { name: /Hands-free listening/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Start Voice Capture' }));
+
+    expect(await screen.findByRole('button', { name: 'Stop Recording' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stop Recording' }));
+
+    expect(await screen.findByRole('button', { name: 'Start Voice Capture' })).toBeTruthy();
   });
 
   it('handles backend session creation error gracefully without breaking voice capture', async () => {
@@ -1641,6 +1782,86 @@ describe('App Component', () => {
     });
   });
 
+  it('executes browser agent steps returned by the assistant service', async () => {
+    const browserSteps = [
+      { type: 'focus_app', app: 'brave' },
+      { type: 'wait', ms: 250 },
+      { type: 'click_control', label: 'Search', app: 'brave' },
+    ];
+    const executeAgentSteps = vi.fn().mockResolvedValue({
+      ok: true,
+      results: browserSteps.map((step, stepIndex) => ({
+        stepIndex,
+        type: step.type,
+        ok: true,
+        message: 'Completed.',
+      })),
+    });
+    Object.defineProperty(window, 'desktopAPI', {
+      configurable: true,
+      value: { isDesktop: false, executeAgentSteps },
+    });
+    vi.mocked(globalThis.fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : (input as Request).url;
+      if (url.includes('/assistant/turn')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: {
+              intent: 'agent_workflow',
+              reply: 'I found the Search control in Brave.',
+              speak_text: 'I found the Search control in Brave.',
+              agent_steps: browserSteps,
+            },
+            timestamp: Date.now(),
+          }),
+        } as Response;
+      }
+      if (url.includes('/sessions')) {
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            session_id: 'browser-bot-session',
+            status: 'created',
+            created_at: '2026-11-15T12:00:00Z',
+            updated_at: '2026-11-15T12:00:00Z',
+          }),
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          data: { status: 'healthy', service: 'sdk-9-voicebot', mock_mode: true },
+          timestamp: Date.now(),
+        }),
+      } as Response;
+    });
+
+    try {
+      render(<App />);
+      const input = screen.getByLabelText('Studio command input');
+      fireEvent.change(input, { target: { value: 'click the search button in Brave' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Run pipeline command' }));
+
+      await waitFor(() => {
+        expect(executeAgentSteps).toHaveBeenCalledWith(browserSteps);
+      });
+      expect(screen.getByText('I found the Search control in Brave.')).toBeTruthy();
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+    }
+  });
+
   it('switches cleanly between Expanded Studio and Floating Mini-HUD modes while preserving privacy default', async () => {
     render(<App />);
 
@@ -1649,7 +1870,7 @@ describe('App Component', () => {
 
     await waitFor(() => {
       expect(screen.getByRole('complementary', { name: 'Emerald Vortex Mini-HUD' })).toBeTruthy();
-      expect(screen.getByText('AcademiaAI // Emerald Vortex Mini-HUD')).toBeTruthy();
+      expect(screen.getByText('AcademiaAI // TONY Prism HUD')).toBeTruthy();
       expect(screen.queryByText(/reading screen/i)).toBeNull();
     });
 

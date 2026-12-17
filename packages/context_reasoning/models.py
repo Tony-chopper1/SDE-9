@@ -560,56 +560,59 @@ class ContextBuilderConfig(BaseModel):
 
 
 class ScreenAnnotation(BaseModel):
-    """Normalized visual overlay annotation in 0..1000 screen coordinate space."""
+    """Normalized (0..1000) visual annotation rendered on the real-time desktop overlay."""
+
     model_config = ConfigDict(extra="ignore")
 
     kind: Literal["circle", "box", "arrow", "line"] = Field(
-        default="box",
-        description="Annotation shape type ('circle', 'box', 'arrow', or 'line').",
+        default="circle",
+        description="Annotation primitive to draw on screen.",
     )
     x: float = Field(
-        default=0.0,
+        default=500.0,
         ge=0.0,
         le=1000.0,
-        description="Normalized horizontal coordinate (0..1000).",
+        description="Center X (for circle) or top-left X (for box) or target X (for arrow/line) in 0..1000 space.",
     )
     y: float = Field(
-        default=0.0,
+        default=500.0,
         ge=0.0,
         le=1000.0,
-        description="Normalized vertical coordinate (0..1000).",
+        description="Center Y (for circle) or top-left Y (for box) or target Y (for arrow/line) in 0..1000 space.",
     )
     width: float = Field(
-        default=0.0,
+        default=80.0,
         ge=0.0,
         le=1000.0,
-        description="Normalized region width (0..1000).",
+        description="Normalized width in 0..1000 space.",
     )
     height: float = Field(
-        default=0.0,
+        default=80.0,
         ge=0.0,
         le=1000.0,
-        description="Normalized region height (0..1000).",
+        description="Normalized height in 0..1000 space.",
     )
     from_x: Optional[float] = Field(
         default=None,
         ge=0.0,
         le=1000.0,
-        description="Optional normalized origin X coordinate (0..1000) for arrow/line annotations.",
+        description="Optional start X in 0..1000 space for arrow/line.",
     )
     from_y: Optional[float] = Field(
         default=None,
         ge=0.0,
         le=1000.0,
-        description="Optional normalized origin Y coordinate (0..1000) for arrow/line annotations.",
+        description="Optional start Y in 0..1000 space for arrow/line.",
     )
-    label: Optional[str] = Field(
-        default=None,
-        description="Optional short human-readable label for the annotation.",
+    label: str = Field(
+        default="",
+        max_length=120,
+        description="Short callout label shown next to the highlight.",
     )
-    color: Optional[str] = Field(
-        default=None,
-        description="Optional CSS/hex color hint for rendering.",
+    color: str = Field(
+        default="#10b981",
+        max_length=32,
+        description="CSS hex accent color for the highlight.",
     )
 
 
@@ -643,7 +646,7 @@ class DesktopAnalysisResult(BaseModel):
     )
     annotations: List[ScreenAnnotation] = Field(
         default_factory=list,
-        description="Optional normalized 0..1000 screen annotations.",
+        description="Visual overlay highlights (circles, boxes, arrows, lines) in 0..1000 normalized screen coordinates.",
     )
     confidence: float = Field(
         default=0.85,
@@ -697,6 +700,6 @@ __all__ = [
     "LLMResponse",
     "CaptureConfig",
     "ContextBuilderConfig",
-    "ScreenAnnotation",
     "DesktopAnalysisResult",
+    "ScreenAnnotation",
 ]

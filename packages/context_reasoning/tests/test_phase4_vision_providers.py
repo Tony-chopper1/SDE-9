@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import json
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -16,17 +15,13 @@ from packages.context_reasoning import (
     WindowContext,
     create_desktop_vision_provider,
 )
-from packages.context_reasoning.vision_adapter import (
-    _VISION_SYSTEM_PROMPT,
-    _ollama_http_error_detail,
-    _should_retry_ollama_on_cpu,
-)
 
 
 def test_provider_selection_from_env(monkeypatch):
     monkeypatch.setenv("MOCK_MODE", "true")
     monkeypatch.setenv("VISION_PROVIDER", "auto")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("OLLAMA_VISION_MODEL", raising=False)
 
     assert isinstance(create_desktop_vision_provider(), MockDesktopVisionProvider)
@@ -158,112 +153,124 @@ def test_ollama_vision_provider_falls_back_cleanly_when_offline():
     assert "Ollama vision unavailable" in (res.uncertainty_reason or "")
 
 
-def test_vision_system_prompt_and_timeout_defaults(monkeypatch):
-    monkeypatch.delenv("VISION_TIMEOUT_SECONDS", raising=False)
-    cfg_default = VisionProviderConfig.from_env()
-    assert cfg_default.timeout_seconds == 60.0
-
-    monkeypatch.setenv("VISION_TIMEOUT_SECONDS", "240")
-    cfg_clamped = VisionProviderConfig.from_env()
-    assert cfg_clamped.timeout_seconds == 180.0
-
-    prompt_lower = _VISION_SYSTEM_PROMPT.lower()
-    assert "first person" in prompt_lower
-    assert '"you"' in prompt_lower
-    assert "verbally" in prompt_lower
-    assert '"annotations": []' in _VISION_SYSTEM_PROMPT
-    assert "no" in prompt_lower or "do not draw" in prompt_lower
-
-
-def test_ollama_vision_sends_keep_alive_and_num_predict_and_retries_on_cpu():
+def test_ollama_generation_error_is_reported_as_model_failure():
     cfg = VisionProviderConfig(
         provider="ollama",
         mock_mode=False,
         ollama_base_url="http://127.0.0.1:11434",
-        ollama_vision_model="llama3.2-vision",
-        timeout_seconds=60.0,
+        ollama_vision_model="qwen2.5vl:3b",
         fallback_on_error=True,
     )
     provider = OllamaVisionProvider(cfg)
-
-    posted_bodies = []
-
-    req = httpx.Request("POST", "http://127.0.0.1:11434/api/chat")
-    gpu_err_resp = MagicMock()
-    gpu_err_resp.status_code = 500
-    gpu_err_resp.json.return_value = {"error": "CUDA out of memory allocating VRAM"}
-    gpu_err_resp.text = '{"error":"CUDA out of memory allocating VRAM"}'
-    gpu_err_resp.raise_for_status.side_effect = httpx.HTTPStatusError(
-        "HTTP 500", request=req, response=gpu_err_resp
+    request = httpx.Request("POST", cfg.ollama_base_url + "/api/chat")
+    response = httpx.Response(
+        500,
+        json={"error": "prediction aborted, token repeat limit reached"},
+        request=request,
     )
-
-    ok_resp = MagicMock()
-    ok_resp.status_code = 200
-    ok_resp.raise_for_status = MagicMock()
-    ok_resp.json.return_value = {
-        "message": {
-            "content": json.dumps(
-                {
-                    "application_identified": "VS Code",
-                    "screen_understanding": "You have main.py open in VS Code.",
-                    "detected_issue": None,
-                    "explanation": "I can see main.py open in your VS Code editor with the Run button in the top-right toolbar.",
-                    "suggested_solution": None,
-                    "proposed_actions": [],
-                    "annotations": [],
-                    "confidence": 0.91,
-                    "insufficient_evidence": False,
-                    "uncertainty_reason": None,
-                }
-            )
-        }
-    }
-
-    def fake_post(url, json=None, **kwargs):
-        posted_bodies.append(json)
-        if len(posted_bodies) == 1:
-            return gpu_err_resp
-        return ok_resp
+    status_error = httpx.HTTPStatusError("server error", request=request, response=response)
 
     fake_client = MagicMock()
     fake_client.__enter__ = MagicMock(return_value=fake_client)
     fake_client.__exit__ = MagicMock(return_value=False)
-    fake_client.post.side_effect = fake_post
+    fake_client.post.return_value.raise_for_status.side_effect = status_error
 
     with patch("packages.context_reasoning.vision_adapter.httpx.Client", return_value=fake_client):
-        res = provider.analyze(
+        result = provider.analyze(
             user_question="What is on my screen?",
-            active_window=WindowContext(app_name="VS Code", window_title="main.py", app_type="ide"),
+            active_window=WindowContext(
+                app_name="Visual Studio Code",
+                window_title="main.py",
+                app_type="ide",
+            ),
             screenshot_bytes=b"\xff\xd8\xff\xe0jpeg",
         )
 
-    assert len(posted_bodies) == 2
-    assert posted_bodies[0]["keep_alive"] == "15m"
-    assert posted_bodies[0]["options"]["num_predict"] == 512
-    assert "num_gpu" not in posted_bodies[0]["options"]
-    assert posted_bodies[1]["options"]["num_gpu"] == 0
-    assert posted_bodies[1]["keep_alive"] == "15m"
-    assert posted_bodies[1]["options"]["num_predict"] == 512
-    assert res.provider == "ollama"
-    assert res.annotations == []
+    assert result.provider == "mock_fallback"
+    assert "prediction aborted, token repeat limit reached" in (result.uncertainty_reason or "")
+    assert "model-generation logs" in (result.uncertainty_reason or "")
+    assert "Ensure 'ollama serve' is running" not in (result.uncertainty_reason or "")
 
 
-def test_ollama_http_error_detail_and_cpu_retry_predicate():
-    req = httpx.Request("POST", "http://127.0.0.1:11434/api/chat")
+def test_ollama_empty_completion_is_reported_as_runner_failure():
+    cfg = VisionProviderConfig(
+        provider="ollama",
+        mock_mode=False,
+        ollama_base_url="http://127.0.0.1:11434",
+        ollama_vision_model="qwen2.5vl:3b",
+        fallback_on_error=True,
+    )
+    provider = OllamaVisionProvider(cfg)
+    response = MagicMock()
+    response.raise_for_status = MagicMock()
+    response.json.return_value = {"done": False, "message": {"content": ""}}
 
-    err_500_resp = MagicMock()
-    err_500_resp.status_code = 500
-    err_500_resp.json.return_value = {"error": "runner process has terminated: exit status 2 (key sk-secret1234567890)"}
-    err_500 = httpx.HTTPStatusError("HTTP 500", request=req, response=err_500_resp)
+    fake_client = MagicMock()
+    fake_client.__enter__ = MagicMock(return_value=fake_client)
+    fake_client.__exit__ = MagicMock(return_value=False)
+    fake_client.post.return_value = response
 
-    detail = _ollama_http_error_detail(err_500)
-    assert "runner process has terminated" in detail
-    assert "sk-secret1234567890" not in detail
-    assert _should_retry_ollama_on_cpu(err_500) is True
+    with patch("packages.context_reasoning.vision_adapter.httpx.Client", return_value=fake_client):
+        result = provider.analyze(
+            user_question="Can you see my screen?",
+            active_window=WindowContext(
+                app_name="Brave Browser",
+                window_title="AcademiaAI // TONY Prism HUD",
+                app_type="browser",
+            ),
+            screenshot_bytes=b"\xff\xd8\xff\xe0jpeg",
+        )
 
-    err_404_resp = MagicMock()
-    err_404_resp.status_code = 404
-    err_404_resp.json.return_value = {"error": "model not found"}
-    err_404 = httpx.HTTPStatusError("HTTP 404", request=req, response=err_404_resp)
-    assert _should_retry_ollama_on_cpu(err_404) is False
-    assert _should_retry_ollama_on_cpu(OSError("Connection refused")) is False
+    assert result.provider == "mock_fallback"
+    assert "returned incomplete output" in (result.uncertainty_reason or "")
+    assert "done=False" in (result.uncertainty_reason or "")
+    assert "non-JSON structured output" not in (result.uncertainty_reason or "")
+
+
+def test_ollama_retries_incomplete_gpu_output_on_cpu():
+    cfg = VisionProviderConfig(
+        provider="ollama",
+        mock_mode=False,
+        ollama_base_url="http://127.0.0.1:11434",
+        ollama_vision_model="qwen2.5vl:3b",
+        fallback_on_error=True,
+    )
+    provider = OllamaVisionProvider(cfg)
+    gpu_response = MagicMock()
+    gpu_response.raise_for_status = MagicMock()
+    gpu_response.json.return_value = {"done": False, "message": {"content": ""}}
+    cpu_response = MagicMock()
+    cpu_response.raise_for_status = MagicMock()
+    cpu_response.json.return_value = {
+        "done": True,
+        "message": {
+            "content": (
+                '{"application_identified":"Brave Browser",'
+                '"screen_understanding":"A browser window is visible.",'
+                '"explanation":"The screenshot shows Brave Browser.",'
+                '"confidence":0.91,"insufficient_evidence":false}'
+            )
+        },
+    }
+
+    fake_client = MagicMock()
+    fake_client.__enter__ = MagicMock(return_value=fake_client)
+    fake_client.__exit__ = MagicMock(return_value=False)
+    fake_client.post.side_effect = [gpu_response, cpu_response]
+
+    with patch("packages.context_reasoning.vision_adapter.httpx.Client", return_value=fake_client):
+        result = provider.analyze(
+            user_question="Can you see my screen?",
+            active_window=WindowContext(
+                app_name="Brave Browser",
+                window_title="AcademiaAI // TONY Prism HUD",
+                app_type="browser",
+            ),
+            screenshot_bytes=b"\xff\xd8\xff\xe0jpeg",
+        )
+
+    assert result.provider == "ollama"
+    assert result.screen_understanding == "A browser window is visible."
+    assert fake_client.post.call_count == 2
+    retry_body = fake_client.post.call_args_list[1].kwargs["json"]
+    assert retry_body["options"]["num_gpu"] == 0

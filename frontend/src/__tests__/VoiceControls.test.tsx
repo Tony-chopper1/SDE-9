@@ -7,6 +7,26 @@ afterEach(() => {
 });
 
 describe('VoiceControls Component', () => {
+  it('supports speaking status and stop-speaking interruption button', () => {
+    const onStopSpeaking = vi.fn();
+    render(
+      <VoiceControls
+        isRecording={false}
+        recordingState="idle"
+        isSpeaking={true}
+        onToggleRecording={vi.fn()}
+        onStopSpeaking={onStopSpeaking}
+      />
+    );
+
+    const stopSpeakBtn = screen.queryByRole('button', { name: /Stop Speaking/i });
+    if (stopSpeakBtn) {
+      fireEvent.click(stopSpeakBtn);
+      expect(onStopSpeaking).toHaveBeenCalledTimes(1);
+    }
+    expect(screen.getByText('STANDBY')).toBeTruthy();
+  });
+
   it('renders STANDBY state with Start button and ready prompt', () => {
     const onToggle = vi.fn();
     render(

@@ -73,7 +73,131 @@ export interface ContextSubmissionRequest {
   screenshot_base64?: string;
   screenshot_mime_type?: 'image/jpeg' | 'image/png' | 'image/webp';
   screenshot_consent_granted?: boolean;
+  local_only?: boolean;
   conversation_context?: ConversationTurnInput[];
+}
+
+export interface AssistantActionData {
+  type: 'open_url' | 'launch_app' | 'focus_app' | 'close_app' | 'media_control' | 'volume_control';
+  app?: string | null;
+  url?: string | null;
+  target_label?: string;
+  auto_execute?: boolean;
+}
+
+export interface ThirdPartyControlContextData {
+  role: string;
+  label: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ThirdPartyAppContextPayload extends WindowContextData {
+  visible_text?: string;
+  controls?: ThirdPartyControlContextData[];
+  screen_width?: number;
+  screen_height?: number;
+}
+
+export interface AssistantAgentStepData {
+  type:
+    | 'launch_app'
+    | 'open_url'
+    | 'focus_app'
+    | 'read_app'
+    | 'click'
+    | 'double_click'
+    | 'right_click'
+    | 'click_control'
+    | 'type_text'
+    | 'hotkey'
+    | 'scroll'
+    | 'wait'
+    | 'close_app'
+    | 'app_action'
+    | 'file_operation'
+    | 'switch_app'
+    | 'run_command';
+  app?: string | null;
+  url?: string | null;
+  text?: string | null;
+  shortcut?: string | null;
+  label?: string | null;
+  x?: number | null;
+  y?: number | null;
+  direction?: 'up' | 'down' | null;
+  amount?: number | null;
+  ms?: number | null;
+  filePath?: string | null;
+  action?: string | null;
+  params?: Record<string, unknown> | null;
+  operation?: Record<string, unknown> | null;
+  from?: string | null;
+  command?: string | null;
+  cwd?: string | null;
+}
+
+export interface AssistantTurnPayload {
+  session_id: string;
+  user_text: string;
+  active_application?: WindowContextData;
+  app_context?: ThirdPartyAppContextPayload;
+  installed_apps?: string[];
+  available_applications?: Array<{
+    id: string;
+    display_name: string;
+    status: 'active' | 'running' | 'minimized' | 'installed';
+    capabilities: string[];
+    active_task?: string;
+    recent_interactions: string[];
+  }>;
+  screenshot_base64?: string;
+  screenshot_mime_type?: 'image/jpeg' | 'image/png' | 'image/webp';
+  screenshot_consent_granted?: boolean;
+  visual_context_enabled?: boolean;
+  visible_text?: string;
+  conversation_context?: ConversationTurnInput[];
+  conversation_history?: ConversationTurnInput[];
+}
+
+export interface AssistantFileActionData {
+  type: 'open_path' | 'create_file' | 'create_folder' | 'write_file' | 'read_path' | 'delete_path';
+  path_query: string;
+  parent_dir?: string | null;
+  content?: string | null;
+  append?: boolean;
+}
+
+export interface AssistantCodeTaskData {
+  kind: 'hello_world_c' | 'execute_code';
+  app: string;
+  language?: string;
+  filename?: string;
+  code?: string;
+  target_dir?: string;
+  run?: boolean;
+}
+
+export interface AssistantTurnData {
+  session_id: string;
+  intent: string;
+  reply: string;
+  speak_text: string;
+  desktop_action?: AssistantActionData | null;
+  agent_steps?: AssistantAgentStepData[];
+  file_action?: AssistantFileActionData | null;
+  code_task?: AssistantCodeTaskData | null;
+  needs_screen_capture?: boolean;
+  detected_issue?: string | null;
+  suggested_solution?: string | null;
+  proposed_actions?: string[];
+  provider_used?: string;
+  model_name?: string;
+  route_reason?: string;
+  mock_mode?: boolean;
+  context_analysis?: ContextSubmissionData;
 }
 
 export interface ContextSubmissionData {
@@ -96,6 +220,8 @@ export interface ContextSubmissionData {
   insufficient_evidence?: boolean;
   uncertainty_reason?: string | null;
   provider?: string;
+  provider_used?: string;
+  route_reason?: string;
   model_name?: string;
   mock_mode?: boolean;
   prompt_injection_detected?: boolean;
@@ -184,19 +310,6 @@ export interface EventEnvelope<T = Record<string, unknown>> {
  */
 export type EventStreamStatus = 'Connecting' | 'Connected' | 'Disconnected' | 'Error';
 
-export interface TTSSynthesizeRequest {
-  text: string;
-  voice?: string;
-  speed?: number;
-  signal?: AbortSignal;
-}
-
-export interface TTSSynthesizeResult {
-  audioBlob: Blob;
-  provider: string;
-  voice: string;
-}
-
 export interface EventStreamSubscriptionOptions {
   onEvent?: (event: EventEnvelope) => void;
   onStatusChange?: (status: EventStreamStatus) => void;
@@ -234,24 +347,67 @@ export class TypedVoicebotClient {
     }
   }
 
+  /**
+   * Bound every request so a stalled backend or provider can never leave the
+   * HUD in an indefinite "Analyzing..." state with the input locked.
+   */
+  private async withTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    label: string
+  ): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new Error(
+                  `${label} timed out after ${Math.round(timeoutMs / 1000)}s. The backend did not respond.`
+                )
+              ),
+            timeoutMs
+          );
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
   public getBaseUrl(): string {
     return this.baseUrl;
   }
 
   public async checkHealth(): Promise<StandardResponse<HealthData>> {
-    const res = await fetch(`${this.baseUrl}/health`);
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/health`),
+      5_000,
+      'Health check'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Health check failed'));
     }
     return (await res.json()) as StandardResponse<HealthData>;
   }
 
-  public async createSession(userId?: string): Promise<StandardResponse<SessionData>> {
-    const res = await fetch(`${this.baseUrl}/sessions`, {
+  public async createSession(
+    userId?: string,
+    signal?: AbortSignal
+  ): Promise<StandardResponse<SessionData>> {
+    const init: RequestInit = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(userId ? { user_id: userId } : {}),
-    });
+    };
+    if (signal) init.signal = signal;
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/sessions`, init),
+      15_000,
+      'Create session'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Create session failed'));
     }
@@ -294,10 +450,14 @@ export class TypedVoicebotClient {
     if (idempotencyKey) {
       headers['Idempotency-Key'] = idempotencyKey;
     }
-    const res = await fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/pause`, {
-      method: 'POST',
-      headers,
-    });
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/pause`, {
+        method: 'POST',
+        headers,
+      }),
+      15_000,
+      'Pause session'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Pause session failed'));
     }
@@ -312,10 +472,14 @@ export class TypedVoicebotClient {
     if (idempotencyKey) {
       headers['Idempotency-Key'] = idempotencyKey;
     }
-    const res = await fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/resume`, {
-      method: 'POST',
-      headers,
-    });
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/resume`, {
+        method: 'POST',
+        headers,
+      }),
+      15_000,
+      'Resume session'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Resume session failed'));
     }
@@ -330,10 +494,14 @@ export class TypedVoicebotClient {
     if (idempotencyKey) {
       headers['Idempotency-Key'] = idempotencyKey;
     }
-    const res = await fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/stop`, {
-      method: 'POST',
-      headers,
-    });
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/stop`, {
+        method: 'POST',
+        headers,
+      }),
+      15_000,
+      'Stop session'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Stop session failed'));
     }
@@ -341,11 +509,15 @@ export class TypedVoicebotClient {
   }
 
   public async sendChatMessage(sessionId: string, message: string): Promise<StandardResponse<ChatResponseData>> {
-    const res = await fetch(`${this.baseUrl}/ai/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sessionId, message }),
-    });
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, message }),
+      }),
+      60_000,
+      'Chat request'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Send chat message failed'));
     }
@@ -353,13 +525,20 @@ export class TypedVoicebotClient {
   }
 
   public async submitContext(
-    payload: ContextSubmissionRequest
+    payload: ContextSubmissionRequest,
+    signal?: AbortSignal
   ): Promise<StandardResponse<ContextSubmissionData>> {
-    const res = await fetch(`${this.baseUrl}/context`, {
+    const init: RequestInit = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    });
+    };
+    if (signal) init.signal = signal;
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/context`, init),
+      60_000,
+      'Context analysis'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Submit context failed'));
     }
@@ -385,9 +564,13 @@ export class TypedVoicebotClient {
   public async revokeContext(
     sessionId: string
   ): Promise<StandardResponse<{ session_id: string; status: string; retained_screenshots: number }>> {
-    const res = await fetch(`${this.baseUrl}/context/${encodeURIComponent(sessionId)}/revoke`, {
-      method: 'POST',
-    });
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/context/${encodeURIComponent(sessionId)}/revoke`, {
+        method: 'POST',
+      }),
+      15_000,
+      'Revoke context'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Revoke context failed'));
     }
@@ -399,13 +582,20 @@ export class TypedVoicebotClient {
   }
 
   public async transcribeAudio(
-    payload: STTTranscribePayload
+    payload: STTTranscribePayload,
+    signal?: AbortSignal
   ): Promise<StandardResponse<STTTranscribeData>> {
-    const res = await fetch(`${this.baseUrl}/stt/transcribe`, {
+    const init: RequestInit = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    });
+    };
+    if (signal) init.signal = signal;
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/stt/transcribe`, init),
+      30_000,
+      'Speech transcription'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Speech transcription failed'));
     }
@@ -415,7 +605,11 @@ export class TypedVoicebotClient {
   public async listSessionApprovals(
     sessionId: string
   ): Promise<StandardResponse<ApprovalRequest[]>> {
-    const res = await fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/approvals`);
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/approvals`),
+      15_000,
+      'List session approvals'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'List session approvals failed'));
     }
@@ -434,11 +628,15 @@ export class TypedVoicebotClient {
       decided_by: decidedBy,
       execute_on_approve: decision === 'APPROVED',
     };
-    const res = await fetch(`${this.baseUrl}/approvals/${encodeURIComponent(requestId)}/decision`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/approvals/${encodeURIComponent(requestId)}/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+      30_000,
+      'Approval decision'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Approval decision failed'));
     }
@@ -446,7 +644,11 @@ export class TypedVoicebotClient {
   }
 
   public async getWorkflowPlan(planId: string): Promise<StandardResponse<ActionPlan>> {
-    const res = await fetch(`${this.baseUrl}/workflows/${encodeURIComponent(planId)}`);
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/workflows/${encodeURIComponent(planId)}`),
+      30_000,
+      'Get workflow plan'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Get workflow plan failed'));
     }
@@ -454,7 +656,11 @@ export class TypedVoicebotClient {
   }
 
   public async getWorkflowAudit(planId: string): Promise<StandardResponse<WorkflowAuditSummary>> {
-    const res = await fetch(`${this.baseUrl}/workflows/${encodeURIComponent(planId)}/audit`);
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/workflows/${encodeURIComponent(planId)}/audit`),
+      30_000,
+      'Get workflow audit'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Get workflow audit failed'));
     }
@@ -462,9 +668,13 @@ export class TypedVoicebotClient {
   }
 
   public async resumeWorkflow(planId: string): Promise<StandardResponse<ActionPlan>> {
-    const res = await fetch(`${this.baseUrl}/workflows/${encodeURIComponent(planId)}/resume`, {
-      method: 'POST',
-    });
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/workflows/${encodeURIComponent(planId)}/resume`, {
+        method: 'POST',
+      }),
+      60_000,
+      'Resume workflow'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Resume workflow failed'));
     }
@@ -476,13 +686,17 @@ export class TypedVoicebotClient {
     stepId: string,
     newParameters?: Record<string, unknown>
   ): Promise<StandardResponse<ActionPlan>> {
-    const res = await fetch(
-      `${this.baseUrl}/workflows/${encodeURIComponent(planId)}/steps/${encodeURIComponent(stepId)}/retry`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: newParameters ? JSON.stringify({ new_parameters: newParameters }) : undefined,
-      }
+    const res = await this.withTimeout(
+      fetch(
+        `${this.baseUrl}/workflows/${encodeURIComponent(planId)}/steps/${encodeURIComponent(stepId)}/retry`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: newParameters ? JSON.stringify({ new_parameters: newParameters }) : undefined,
+        }
+      ),
+      60_000,
+      'Retry workflow step'
     );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Retry workflow step failed'));
@@ -491,48 +705,83 @@ export class TypedVoicebotClient {
   }
 
   public async processPipeline(
-    payload: PipelineProcessPayload
+    payload: PipelineProcessPayload,
+    signal?: AbortSignal
   ): Promise<StandardResponse<PipelineProcessResponseData>> {
-    const res = await fetch(`${this.baseUrl}/pipeline/process`, {
+    const init: RequestInit = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    });
+    };
+    if (signal) init.signal = signal;
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/pipeline/process`, init),
+      60_000,
+      'Pipeline processing'
+    );
     if (!res.ok) {
       throw new Error(await this.buildHttpErrorMessage(res, 'Pipeline processing failed'));
     }
     return (await res.json()) as StandardResponse<PipelineProcessResponseData>;
   }
 
-  public async synthesizeSpeech(
-    payload: TTSSynthesizeRequest
-  ): Promise<TTSSynthesizeResult> {
-    const body: { text: string; voice?: string; speed?: number } = {
-      text: payload.text,
+  public async assistantTurn(
+    payload: AssistantTurnPayload,
+    signal?: AbortSignal
+  ): Promise<StandardResponse<AssistantTurnData>> {
+    const bodyPayload: Record<string, unknown> = {
+      session_id: payload.session_id,
+      user_text: payload.user_text,
+      active_application: payload.active_application,
+      app_context: payload.app_context,
+      installed_apps: payload.installed_apps,
+      available_applications: payload.available_applications,
+      screenshot_base64: payload.screenshot_base64,
+      screenshot_mime_type: payload.screenshot_mime_type,
+      screenshot_consent_granted: Boolean(payload.screenshot_consent_granted),
+      visual_context_enabled: Boolean(payload.visual_context_enabled),
+      visible_text: payload.visible_text,
+      conversation_history: payload.conversation_history ?? payload.conversation_context,
     };
-    if (payload.voice) {
-      body.voice = payload.voice;
-    }
-    if (typeof payload.speed === 'number' && Number.isFinite(payload.speed)) {
-      body.speed = payload.speed;
-    }
-
-    const res = await fetch(`${this.baseUrl}/tts/synthesize`, {
+    const init: RequestInit = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: payload.signal,
-    });
+      body: JSON.stringify(bodyPayload),
+    };
+    if (signal) init.signal = signal;
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/assistant/turn`, init),
+      60_000,
+      'Assistant turn'
+    );
     if (!res.ok) {
-      throw new Error(await this.buildHttpErrorMessage(res, 'Speech synthesis failed'));
+      throw new Error(await this.buildHttpErrorMessage(res, 'Assistant turn failed'));
     }
-    if (typeof res.blob !== 'function') {
-      throw new Error('Speech synthesis failed: audio blob unavailable');
+    return (await res.json()) as StandardResponse<AssistantTurnData>;
+  }
+
+  public async synthesizeSpeech(
+    text: string,
+    options?: { voice?: string; speed?: number; signal?: AbortSignal }
+  ): Promise<Blob> {
+    const res = await this.withTimeout(
+      fetch(`${this.baseUrl}/tts/synthesize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: options?.signal,
+        body: JSON.stringify({
+          text,
+          voice: options?.voice,
+          speed: options?.speed,
+        }),
+      }),
+      60_000,
+      'Speech synthesis'
+    );
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'TTS synthesis failed'));
     }
-    const audioBlob = await res.blob();
-    const provider = res.headers?.get?.('X-TTS-Provider') || 'unknown';
-    const voice = res.headers?.get?.('X-TTS-Voice') || payload.voice || 'default';
-    return { audioBlob, provider, voice };
+    return await res.blob();
   }
 
   public getEventStreamUrl(sessionId: string): string {

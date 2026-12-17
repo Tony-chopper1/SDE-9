@@ -81,7 +81,9 @@ def test_context_validates_screenshot_format_and_size():
     assert res_oversized.status_code == 400
 
 
-def test_context_analyzes_active_window_and_revokes_cleanly():
+def test_context_analyzes_active_window_and_revokes_cleanly(monkeypatch):
+    monkeypatch.setenv("MOCK_MODE", "true")
+    monkeypatch.setenv("VISION_PROVIDER", "mock")
     sid = _create_session()
     jpeg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 64).decode("ascii")
 
@@ -138,6 +140,8 @@ def test_stt_transcribe_validates_and_supports_live_whisper_or_mock_fallback(mon
     assert missing_sess.status_code == 404
 
     # Offline mock fallback succeeds cleanly
+    monkeypatch.setenv("MOCK_MODE", "true")
+    monkeypatch.setenv("STT_PROVIDER", "mock")
     mock_res = client.post(
         "/api/v1/stt/transcribe",
         json={"session_id": sid, "audio_base64": audio_b64, "mime_type": "audio/webm", "phrase_index": 0},
@@ -145,6 +149,36 @@ def test_stt_transcribe_validates_and_supports_live_whisper_or_mock_fallback(mon
     assert mock_res.status_code == 200
     assert mock_res.json()["data"]["mock_mode"] is True
     assert len(mock_res.json()["data"]["text"]) > 0
+
+    # Local in-process OpenWhisper path with mocked LocalOpenWhisperTranscriber.transcribe
+    monkeypatch.setenv("MOCK_MODE", "false")
+    monkeypatch.setenv("STT_PROVIDER", "local_whisper")
+    monkeypatch.setenv("WHISPER_LOCAL_MODEL", "base")
+
+    from packages.speech_to_text.models import TranscriptSegment
+
+    fake_seg = TranscriptSegment(
+        id="lw-base-0-0",
+        text="Check my local faster whisper transcript.",
+        confidence=0.92,
+        start_time=0.0,
+        end_time=1.4,
+        is_final=True,
+        language="en",
+    )
+    with patch(
+        "packages.speech_to_text.local_whisper.LocalOpenWhisperTranscriber.transcribe",
+        return_value=[fake_seg],
+    ):
+        local_res = client.post(
+            "/api/v1/stt/transcribe",
+            json={"session_id": sid, "audio_base64": audio_b64, "mime_type": "audio/webm"},
+        )
+    assert local_res.status_code == 200
+    assert local_res.json()["data"]["provider"] == "local_whisper"
+    assert local_res.json()["data"]["model_name"] == "faster-whisper-base"
+    assert local_res.json()["data"]["mock_mode"] is False
+    assert "faster whisper" in local_res.json()["data"]["text"]
 
     # Live Whisper path with mocked httpx response
     monkeypatch.setenv("MOCK_MODE", "false")

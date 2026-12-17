@@ -94,39 +94,57 @@ _COMPLEX_DEBUG_KEYWORDS = (
     "modulenotfounderror",
     "nullpointer",
     "segfault",
-    "write a story",
-    "write a poem",
-    "write an essay",
-    "short story",
-    "creative writing",
-    "long-form",
-    "long form",
-    "multi-line",
-    "multiline",
-    "multiple lines",
-    "several lines",
-    "blog post",
-    "cover letter",
-    "narrative",
+    "write ",
+    "story",
+    "poem",
+    "essay",
+    "article",
+    "explain how",
+    "explain why",
+    "generate ",
+    "compare ",
+    "difference between",
+    "summarize",
+    "summary",
+    "analyze",
+    "analyse",
+    "review ",
+    "design ",
+    "build ",
+    "create ",
+    "convert ",
+    "fix ",
+    "solve ",
+    "automate",
+    "workflow",
+    "script",
+    "program",
+    "code",
+    "in python",
+    "in javascript",
+    "in typescript",
+    "in c++",
+    "in sql",
+    "in bash",
+    "algorithm",
+    "information about",
+    "finormation about",
+    "details about",
+    "overview",
+    "tell me about",
+    "recommend",
+    "what is on",
+    "whats on",
+    "what do you see",
+    "can you see",
+    "can u see",
+    "canu see",
+    "describe ",
 )
 
-_CREATIVE_GENERATION_PATTERNS: Tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"\b(?:write|compose|draft|create|generate|author|tell|craft|type)\b"
-        r"(?:\s+\w+){0,5}\s+"
-        r"\b(?:story|stories|poem|poems|haiku|sonnet|essay|essays|article|blog|letter|script|speech|narrative|lyrics|paragraph|paragraphs|report|summary)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b(?:write|type|enter|insert|put|generate|draft|paste)\b.*"
-        r"\b(?:multi-?line|long[- ]form|multiple\s+lines|several\s+lines|"
-        r"into\s+(?:the\s+|an?\s+)?(?:editor|notepad|document|word|docs|buffer|file))\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b\d+\s*[- ]?(?:words?|lines?|paragraphs?|pages?|stanzas?|chapters?)\b",
-        re.IGNORECASE,
-    ),
+_SIMPLE_QUICK_LOOKUP_PATTERN = re.compile(
+    r"^(?:explain\s+[a-z0-9_-]+(?:\s+[a-z0-9_-]+)?\s+quickly)[?.!\s]*$",
+    re.IGNORECASE,
 )
 
 _WORKFLOW_PLANNING_PATTERNS: Tuple[re.Pattern[str], ...] = (
@@ -201,7 +219,7 @@ def classify_query_complexity(
 
     - ``normal``: short Q&A, greetings, simple lookups, quick file searches.
     - ``complex``: multi-step coding/debugging, deep error diagnosis with screen
-      context, creative/long-form generation, or multi-tool workflow planning.
+      context, or multi-tool workflow planning.
     """
     extracted_query = (query or "").strip()
     extracted_screen = ""
@@ -243,32 +261,55 @@ def classify_query_complexity(
     if any(pat.search(extracted_query) for pat in _WORKFLOW_PLANNING_PATTERNS):
         return "complex", "multi_tool_workflow_planning"
 
-    # 2. Screen context present with diagnostic/error/code signals -> complex
-    if (has_screen_context or screen_meaningful) and (
-        any(kw in q_lower for kw in ("error", "exception", "fail", "bug", "debug", "diagnose", "fix", "why", "explain"))
+    # 2. Screen context present with non-trivial or diagnostic queries -> complex
+    if (has_screen_context or screen_meaningful) and not _SIMPLE_GREETING_PATTERN.match(extracted_query) and (
+        any(
+            kw in q_lower
+            for kw in (
+                "error",
+                "exception",
+                "fail",
+                "bug",
+                "debug",
+                "diagnose",
+                "fix",
+                "why",
+                "explain",
+                "see",
+                "screen",
+                "window",
+                "describe",
+                "read",
+                "click",
+                "stuck",
+                "help",
+                "where",
+                "what",
+            )
+        )
         or any(kw in s_lower for kw in ("traceback", "error", "exception", "failed", "stack"))
-        or ("\n" in norm_screen and len(norm_screen) >= 60)
+        or ("\n" in norm_screen and len(norm_screen) >= 40)
     ):
-        return "complex", "deep_error_diagnosis_with_screen_context"
+        return "complex", "deep_error_diagnosis_or_visual_screen_context"
 
-    # 3. Short greetings and quick file searches without diagnostic screen context -> normal
+    # 3. Short greetings, quick lookups, and quick file searches without diagnostic screen context -> normal
     if _SIMPLE_GREETING_PATTERN.match(extracted_query):
         return "normal", "short_greeting_or_ack"
+    if _SIMPLE_QUICK_LOOKUP_PATTERN.match(extracted_query):
+        return "normal", "quick_concept_lookup"
     if _SIMPLE_FILE_SEARCH_PATTERN.match(extracted_query):
         return "normal", "quick_file_search"
 
-    # 4. Multi-step coding / debugging / long-form keywords -> complex
-    if any(kw in q_lower for kw in _COMPLEX_DEBUG_KEYWORDS):
-        return "complex", "multi_step_coding_or_debugging"
+    # 4. Multi-step coding / debugging / creative / reasoning or long-form generation -> complex
+    if any(kw in q_lower for kw in _COMPLEX_DEBUG_KEYWORDS) or re.search(
+        r"\b(?:write|create|draft|compose|generate|build|make)\b.*\b(?:\d+\s+lines?|story|poem|essay|letter|email|script|program|code|function|app|api|file|in\s+(?:text\s*editor|notepad|gedit|vs\s*code|vscode))\b",
+        q_lower,
+    ):
+        return "complex", "multi_step_coding_or_generation"
 
-    # 5. Creative / long-form / multi-line editor generation requests -> complex
-    non_empty_lines = [ln for ln in extracted_query.splitlines() if ln.strip()]
-    if len(non_empty_lines) >= 2 or any(pat.search(extracted_query) for pat in _CREATIVE_GENERATION_PATTERNS):
-        return "complex", "creative_or_longform_generation"
-
-    # 6. Long / multi-clause analytical requests -> complex
+    # 5. Multi-clause or non-trivial reasoning requests -> complex
     word_count = len(extracted_query.split())
-    if word_count >= 28 or len(extracted_query) >= 180 or "```" in extracted_query:
+    if word_count >= 10 or len(extracted_query) >= 60 or "```" in extracted_query:
         return "complex", "detailed_multi_clause_query"
 
     return "normal", "short_qa_or_simple_lookup"
@@ -461,7 +502,7 @@ class OllamaLLMClient(BaseLLMClient):
         body: Dict[str, Any] = {
             "model": self.model_name,
             "stream": False,
-            "options": {"temperature": self.temperature},
+            "options": {"temperature": self.temperature, "num_predict": 1400},
             "messages": [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": safe_prompt},
@@ -826,7 +867,16 @@ class HybridLLMRouter(BaseLLMClient):
             self.last_route = outcome
             return outcome
 
-        if complexity == "normal":
+        prefer_cloud_when_key = (
+            os.getenv("CLOUD_FIRST_WHEN_KEY_PRESENT", "false").strip().lower() in {"true", "1", "yes"}
+        )
+        effective_query = (query or _extract_tagged_block(safe_prompt, "USER_QUERY") or safe_prompt).strip()
+        is_trivial_greeting = bool(effective_query and _SIMPLE_GREETING_PATTERN.match(effective_query))
+
+        if (
+            complexity == "normal"
+            and not (prefer_cloud_when_key and self.is_online and self.cloud_client.has_api_key and not is_trivial_greeting)
+        ):
             outcome = self._invoke_ollama_or_mock(
                 safe_prompt,
                 timeout,

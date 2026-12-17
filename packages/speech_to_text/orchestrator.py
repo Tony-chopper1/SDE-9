@@ -257,12 +257,6 @@ class SpeechToTextOrchestrator:
             if not pcm_raw:
                 return []
 
-            frame_bytes = 2 * max(1, ch)
-            aligned_len = (len(pcm_raw) // frame_bytes) * frame_bytes
-            if aligned_len == 0:
-                return []
-            pcm_raw = pcm_raw[:aligned_len]
-
             self._total_frames_processed += 1
             self._total_audio_bytes_ingested += len(pcm_raw)
 

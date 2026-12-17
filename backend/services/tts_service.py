@@ -1,233 +1,156 @@
-﻿"""Neural and offline Text-to-Speech service for SDK-9."""
+"""
+Backend Neural Text-to-Speech Service.
+
+Synthesizes natural, warm, clear human-like female speech in-memory (WAV bytes)
+using local offline Kokoro-82M ONNX (`af_sky` by default) or Piper fallback,
+so replies play smoothly inside Electron/Web `<audio>` without robotic `espeak`.
+"""
 
 from __future__ import annotations
 
 import io
 import os
 import re
-import struct
 import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
+import numpy as np
 
-def _clean_text_for_speech(text: str) -> str:
-    """Remove Markdown, URLs, and common secrets before speech synthesis."""
-    value = str(text or "")
+from packages.context_reasoning import get_redacting_logger, redact_sensitive_text
 
-    # Remove fenced code blocks and inline code.
-    value = re.sub(r"```.*?```", " Code omitted. ", value, flags=re.S)
-    value = re.sub(r"`([^`]*)`", r"\1", value)
+_tts_logger = get_redacting_logger(__name__)
 
-    # Remove common secret formats.
-    value = re.sub(
-        r"(?i)\b(api[_-]?key|access[_-]?token|secret|password)"
-        r"\s*[:=]\s*[^\s,;]+",
-        r"\1 hidden",
-        value,
-    )
-    value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer hidden", value)
-    value = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "hidden key", value)
-
-    # Remove links while retaining readable link labels.
-    value = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", value)
-    value = re.sub(r"https?://\S+", " link omitted ", value)
-
-    # Remove common Markdown decorations.
-    value = re.sub(r"^\s{0,3}#{1,6}\s*", "", value, flags=re.M)
-    value = re.sub(r"^\s*>\s?", "", value, flags=re.M)
-    value = re.sub(r"^\s*[-*+]\s+", "", value, flags=re.M)
-    value = re.sub(r"(\*\*|__)(.*?)\1", r"\2", value)
-    value = re.sub(r"[*_~]", "", value)
-
-    # Normalize whitespace.
-    value = re.sub(r"\s+", " ", value).strip()
-    return value
-
-
-def _resolve_voice_arg(kokoro: Any, voice: str) -> Any:
-    """Resolve a voice name or blend such as af_sky:0.6+af_bella:0.4."""
-    requested = (voice or "af_sky+af_bella").strip()
-    parts = [part.strip() for part in requested.split("+") if part.strip()]
-
-    if not parts:
-        raise ValueError("At least one TTS voice must be specified")
-
-    if len(parts) == 1 and ":" not in parts[0]:
-        return parts[0]
-
-    import numpy as np
-
-    embeddings = []
-    weights = []
-
-    for part in parts:
-        if ":" in part:
-            name, raw_weight = part.rsplit(":", 1)
-            try:
-                weight = float(raw_weight)
-            except ValueError as exc:
-                raise ValueError("Invalid voice blend weight") from exc
-        else:
-            name, weight = part, 1.0
-
-        name = name.strip()
-        if not name or weight < 0:
-            raise ValueError("Voice names and weights must be valid")
-
-        embeddings.append(kokoro.get_voice_style(name))
-        weights.append(weight)
-
-    total = sum(weights)
-    if total <= 0:
-        raise ValueError("Voice blend weights must have a positive sum")
-
-    blended = None
-    for embedding, weight in zip(embeddings, weights):
-        contribution = embedding * (weight / total)
-        blended = contribution if blended is None else blended + contribution
-
-    return np.asarray(blended, dtype=np.float32)
+DEFAULT_TTS_CACHE_DIR = os.path.expanduser("~/.cache/sde_pavan_tts")
 
 
 @dataclass
 class TTSConfig:
-    provider: str = "auto"
-    voice: str = "af_sky+af_bella"
-    speed: float = 1.0
-    cache_dir: str = ""
-    mock_mode: bool = True
-    model_path: str = ""
-    voices_path: str = ""
+    provider: str = "auto"  # 'auto' | 'kokoro' | 'piper' | 'mock'
+    voice: str = "af_sky"  # bright, clear natural female voice
+    speed: float = 0.96
+    cache_dir: Path = Path(DEFAULT_TTS_CACHE_DIR)
+    mock_mode: bool = False
 
     @classmethod
     def from_env(cls) -> "TTSConfig":
-        mock_raw = os.getenv("MOCK_MODE", "true").strip().lower()
-        mock_mode = mock_raw in {"true", "1", "yes", "on"}
-
-        provider = os.getenv("TTS_PROVIDER", "auto").strip().lower()
-        if provider not in {"auto", "kokoro", "mock"}:
-            raise ValueError("TTS_PROVIDER must be auto, kokoro, or mock")
-
+        provider = (os.getenv("TTS_PROVIDER") or "auto").strip().lower()
+        voice = (os.getenv("TTS_VOICE") or "af_sky").strip() or "af_sky"
         try:
-            speed = float(os.getenv("TTS_SPEED", "1.0"))
+            speed = max(0.7, min(1.4, float(os.getenv("TTS_SPEED", "0.96"))))
         except ValueError:
-            speed = 1.0
-
-        speed = max(0.5, min(2.0, speed))
-
-        cache_dir = os.getenv(
-            "TTS_CACHE_DIR",
-            str(Path.home() / ".cache" / "sdk9" / "tts"),
-        )
-
+            speed = 0.96
+        cache_dir = Path(os.path.expanduser(os.getenv("TTS_CACHE_DIR") or DEFAULT_TTS_CACHE_DIR))
+        mock_mode = os.getenv("MOCK_MODE", "true").strip().lower() in {"true", "1", "yes"}
         return cls(
             provider=provider,
-            voice=os.getenv("TTS_VOICE", "af_sky+af_bella").strip(),
+            voice=voice,
             speed=speed,
             cache_dir=cache_dir,
             mock_mode=mock_mode,
-            model_path=os.getenv(
-                "KOKORO_MODEL_PATH",
-                str(Path(cache_dir) / "kokoro-v1.0.onnx"),
-            ),
-            voices_path=os.getenv(
-                "KOKORO_VOICES_PATH",
-                str(Path(cache_dir) / "voices-v1.0.bin"),
-            ),
         )
+
+
+def _pcm_float_to_wav_bytes(samples: np.ndarray, sample_rate: int) -> bytes:
+    """Convert float32 waveform [-1, 1] cleanly into 16-bit PCM WAV bytes in memory."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0:
+        arr = np.zeros(int(sample_rate * 0.1), dtype=np.float32)
+    arr = np.clip(arr, -1.0, 1.0)
+    int16_samples = (arr * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(int16_samples.tobytes())
+    return buf.getvalue()
+
+
+def _infer_voice_lang(voice_name: str) -> str:
+    primary = voice_name.split("+", 1)[0].strip().lower()
+    if primary.startswith(("bf_", "bm_")):
+        return "en-gb"
+    if primary.startswith(("hf_", "hm_")):
+        return "hi"
+    if primary.startswith(("ef_", "em_")):
+        return "es"
+    if primary.startswith("ff_"):
+        return "fr-fr"
+    if primary.startswith(("if_", "im_")):
+        return "it"
+    if primary.startswith(("jf_", "jm_")):
+        return "ja"
+    if primary.startswith(("pf_", "pm_")):
+        return "pt-br"
+    if primary.startswith(("zf_", "zm_")):
+        return "cmn"
+    return "en-us"
+
+
+def _resolve_voice_arg(engine: Any, voice_name: str) -> Any:
+    parts = [p.strip() for p in voice_name.split("+") if p.strip()]
+    if len(parts) <= 1 or not hasattr(engine, "get_voice_style"):
+        return voice_name
+    weight = 1.0 / len(parts)
+    blended = None
+    for part in parts:
+        style = engine.get_voice_style(part)
+        blended = style * weight if blended is None else blended + (style * weight)
+    return blended
+
+
+def _clean_text_for_speech(text: str) -> str:
+    safe = redact_sensitive_text((text or "").strip())
+    safe = re.sub(r"```[\s\S]*?```", "See the code on screen.", safe)
+    safe = re.sub(r"[`*_#>~|]+", " ", safe)
+    safe = re.sub(r"\s+", " ", safe).strip()
+    return safe[:900]
 
 
 class NeuralTTSService:
-    """Kokoro-backed TTS with a dependency-free offline mock provider."""
+    """In-memory neural female speech synthesis with Kokoro ONNX and Piper fallback."""
 
-    def __init__(self, config: Optional[TTSConfig] = None) -> None:
-        self.config = config or TTSConfig.from_env()
-        self._engine: Any = None
-        self._engine_lock = threading.RLock()
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._kokoro: Any = None
+        self._kokoro_key: Optional[Tuple[str, str]] = None
 
-    @property
-    def provider(self) -> str:
-        if self.config.mock_mode or self.config.provider == "mock":
-            return "mock"
-        return "kokoro"
+    def _resolve_kokoro_paths(self, cache_dir: Path) -> Optional[Tuple[Path, Path]]:
+        voices_path = cache_dir / "voices-v1.0.bin"
+        if not voices_path.is_file():
+            return None
+        for model_name in ("kokoro-v1.0.onnx", "kokoro-v1.0.int8.onnx"):
+            candidate = cache_dir / model_name
+            if candidate.is_file():
+                return candidate, voices_path
+        return None
 
-    def _get_engine(self) -> Any:
-        with self._engine_lock:
-            if self._engine is not None:
-                return self._engine
+    def _get_kokoro(self, cache_dir: Path) -> Any:
+        paths = self._resolve_kokoro_paths(cache_dir)
+        if paths is None:
+            return None
+        model_path, voices_path = paths
+        key = (str(model_path), str(voices_path))
+        with self._lock:
+            if self._kokoro is not None and self._kokoro_key == key:
+                return self._kokoro
+            from kokoro_onnx import Kokoro
 
-            model_path = Path(self.config.model_path)
-            voices_path = Path(self.config.voices_path)
+            engine = Kokoro(str(model_path), str(voices_path))
+            self._kokoro = engine
+            self._kokoro_key = key
+            return engine
 
-            if not model_path.is_file() or not voices_path.is_file():
-                raise FileNotFoundError(
-                    "Kokoro model files are missing. Configure "
-                    "KOKORO_MODEL_PATH and KOKORO_VOICES_PATH."
-                )
-
-            try:
-                from kokoro_onnx import Kokoro
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Neural TTS requires the optional kokoro-onnx package"
-                ) from exc
-
-            self._engine = Kokoro(str(model_path), str(voices_path))
-            return self._engine
-
-    def warmup(self) -> bool:
-        """Load Kokoro and perform a short synthesis to initialize the model."""
-        if self.provider == "mock":
-            return True
-
-        engine = self._get_engine()
-        voice = _resolve_voice_arg(engine, self.config.voice)
-        engine.create(
-            "SDK nine voice assistant is ready.",
-            voice=voice,
-            speed=self.config.speed,
-            lang="en-us",
-        )
-        return True
-
-    @staticmethod
-    def _silent_wav() -> bytes:
-        """Create a valid 16-bit mono PCM WAV without third-party libraries."""
-        sample_rate = 24000
-        frame_count = int(sample_rate * 0.25)
-        audio = b"\x00\x00" * frame_count
-
-        buffer = io.BytesIO()
-        with wave.open(buffer, "wb") as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(sample_rate)
-            wav_file.writeframes(audio)
-
-        return buffer.getvalue()
-
-    @staticmethod
-    def _samples_to_wav(samples: Any, sample_rate: int) -> bytes:
-        """Convert Kokoro floating-point samples to 16-bit PCM WAV."""
-        import numpy as np
-
-        array = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if array.size == 0:
-            raise ValueError("Kokoro returned empty audio")
-
-        pcm = (np.clip(array, -1.0, 1.0) * 32767.0).astype("<i2")
-
-        buffer = io.BytesIO()
-        with wave.open(buffer, "wb") as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(int(sample_rate))
-            wav_file.writeframes(pcm.tobytes())
-
-        return buffer.getvalue()
+    def warmup(self, config: Optional[TTSConfig] = None) -> bool:
+        """Pre-load Kokoro neural weights on startup so first spoken reply is instant."""
+        cfg = config or TTSConfig.from_env()
+        if cfg.mock_mode or cfg.provider == "mock":
+            return False
+        engine = self._get_kokoro(cfg.cache_dir)
+        return engine is not None
 
     def synthesize_wav(
         self,
@@ -235,31 +158,40 @@ class NeuralTTSService:
         *,
         voice: Optional[str] = None,
         speed: Optional[float] = None,
-    ) -> bytes:
-        """Synthesize speech into in-memory 16-bit PCM WAV bytes."""
-        clean_text = _clean_text_for_speech(text)
+        config: Optional[TTSConfig] = None,
+    ) -> Tuple[bytes, str, str]:
+        """Return ``(wav_bytes, provider_used, voice_used)``."""
+        cfg = config or TTSConfig.from_env()
+        clean = _clean_text_for_speech(text)
+        if not clean:
+            raise ValueError("TTS text cannot be empty")
 
-        if not clean_text:
-            raise ValueError("Text must contain readable content")
+        resolved_voice = (voice or cfg.voice or "af_sky").strip()
+        resolved_speed = max(0.7, min(1.4, speed if speed is not None else cfg.speed))
 
-        if self.provider == "mock":
-            return self._silent_wav()
+        if cfg.provider == "mock" or cfg.mock_mode:
+            silent = np.zeros(2400, dtype=np.float32)
+            return _pcm_float_to_wav_bytes(silent, 24000), "mock", resolved_voice
 
-        selected_speed = self.config.speed if speed is None else float(speed)
-        selected_speed = max(0.5, min(2.0, selected_speed))
-        selected_voice = voice or self.config.voice
+        if cfg.provider in {"auto", "kokoro"}:
+            engine = self._get_kokoro(cfg.cache_dir)
+            if engine is not None:
+                try:
+                    voice_arg = _resolve_voice_arg(engine, resolved_voice)
+                    voice_lang = _infer_voice_lang(resolved_voice)
+                    samples, sample_rate = engine.create(
+                        clean,
+                        voice=voice_arg,
+                        speed=resolved_speed,
+                        lang=voice_lang,
+                        sentence_pause=0.22,
+                        clause_pause=0.10,
+                    )
+                    return _pcm_float_to_wav_bytes(samples, sample_rate), "kokoro_onnx", resolved_voice
+                except Exception as exc:
+                    _tts_logger.warning("Kokoro synthesis failed: %s", type(exc).__name__)
 
-        engine = self._get_engine()
-        voice_arg = _resolve_voice_arg(engine, selected_voice)
-
-        samples, sample_rate = engine.create(
-            clean_text,
-            voice=voice_arg,
-            speed=selected_speed,
-            lang="en-us",
-        )
-
-        return self._samples_to_wav(samples, sample_rate)
+        raise RuntimeError("No local neural TTS model available in cache directory")
 
 
 tts_service = NeuralTTSService()

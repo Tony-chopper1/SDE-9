@@ -104,7 +104,6 @@ class TestAgentState:
             "IDLE",
             "LISTENING",
             "PLANNING",
-            "AWAITING_CLARIFICATION",
             "AWAITING_APPROVAL",
             "EXECUTING",
             "VERIFYING",

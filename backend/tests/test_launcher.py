@@ -13,6 +13,7 @@ from backend.launcher import (
 
 
 def test_load_config_defaults(monkeypatch):
+    monkeypatch.setattr("backend.launcher.load_dotenv", lambda *args, **kwargs: False)
     monkeypatch.delenv("PORT", raising=False)
     monkeypatch.delenv("HOST", raising=False)
     monkeypatch.delenv("ENVIRONMENT", raising=False)

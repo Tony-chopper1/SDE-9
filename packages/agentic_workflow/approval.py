@@ -328,13 +328,6 @@ class ApprovalManager:
         Returns:
             ``True`` if permitted, ``False`` if blocked by approval gate.
         """
-        # Strictly block execution while interactive clarification is pending
-        if (
-            getattr(plan, "requires_clarification", False)
-            or plan.status == PlanStatus.AWAITING_CLARIFICATION
-        ):
-            return False
-
         # If low-risk informational plan, auto-permitted
         if not plan.requires_approval:
             return True

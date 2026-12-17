@@ -27,14 +27,11 @@ from packages.agentic_workflow.mock_executor import (
     ToolExecutionTimeoutError,
 )
 from packages.agentic_workflow.models import (
-    ActionCategory,
     ActionPlan,
     AgentState,
     ApprovalRequest,
     ApprovalStatus,
     AuditEvent,
-    ClarificationOption,
-    ClarificationRequest,
     PermissionScope,
     PlanStatus,
     SafetyLevel,
@@ -79,14 +76,10 @@ from packages.agentic_workflow.validator import (
     MissingDependencyError,
     PlanValidationError,
     PlanValidator,
-    PolicyViolationError,
 )
 
 __all__ = [
     # Models & Enums
-    "ActionCategory",
-    "ClarificationOption",
-    "ClarificationRequest",
     "SafetyLevel",
     "AgentState",
     "PermissionScope",
@@ -120,7 +113,6 @@ __all__ = [
     "PlanValidationError",
     "CircularDependencyError",
     "MissingDependencyError",
-    "PolicyViolationError",
     # Tool Registry & Permissions
     "ToolRegistry",
     "ToolNotFoundError",

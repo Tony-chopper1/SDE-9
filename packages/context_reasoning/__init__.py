@@ -21,8 +21,8 @@ from packages.context_reasoning.models import (
     LLMResponse,
     CaptureConfig,
     ContextBuilderConfig,
-    ScreenAnnotation,
     DesktopAnalysisResult,
+    ScreenAnnotation,
 )
 from packages.context_reasoning.exceptions import (
     ContextReasoningError,
@@ -113,8 +113,8 @@ __all__ = [
     "LLMResponse",
     "CaptureConfig",
     "ContextBuilderConfig",
-    "ScreenAnnotation",
     "DesktopAnalysisResult",
+    "ScreenAnnotation",
     "WorkflowProposal",
     # Exceptions
     "ContextReasoningError",

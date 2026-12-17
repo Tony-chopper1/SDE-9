@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/react';
 import { MiniHudOverlay } from '../components/MiniHudOverlay';
 import { ApprovalRequest } from '../types/workflow';
 import { buildDesktopActionSequence } from '../utils/actionProposal';
@@ -34,18 +34,19 @@ describe('MiniHudOverlay Component', () => {
     expect(screen.queryByRole('complementary', { name: 'Emerald Vortex Mini-HUD' })).toBeNull();
   });
 
-  it('renders top-center Pixel Assistant Dock, speech-bubble drawer, live transcript, confidence badge, and 3 quick controls', () => {
-    render(<MiniHudOverlay {...baseProps} recordingState="recording" />);
+  it('renders glassmorphism speech-bubble pill, live transcript, confidence badge, and 3 Pixel Dock buttons', () => {
+    const { container } = render(<MiniHudOverlay {...baseProps} recordingState="recording" />);
 
-    expect(screen.getByRole('toolbar', { name: 'Pixel Assistant Dock' })).toBeTruthy();
     expect(screen.getByText('Listening...')).toBeTruthy();
-    expect(screen.getByText('AcademiaAI // Emerald Vortex Mini-HUD')).toBeTruthy();
+    expect(screen.getByText('AcademiaAI // TONY Prism HUD')).toBeTruthy();
     expect(screen.getByText('Check dict.get on line 42 — KeyError fixed?')).toBeTruthy();
     expect(screen.getByText('96%')).toBeTruthy();
 
+    expect(container.querySelector('.pixel-dock')).toBeTruthy();
+    expect(container.querySelectorAll('.pixel-dock-btn')).toHaveLength(3);
     expect(screen.getByRole('button', { name: /microphone/i })).toBeTruthy();
     expect(screen.getByRole('button', { name: /spoken voice replies/i })).toBeTruthy();
-    expect(screen.getByRole('switch', { name: /Toggle Mini-HUD Screen Context \(currently OFF, Alt\+C\)/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Toggle Mini-HUD Screen Context \(currently OFF, Alt\+C\)/i })).toBeTruthy();
   });
 
   it('never shows "reading screen" when Screen Context is OFF, and shows it only when ON', () => {
@@ -63,17 +64,16 @@ describe('MiniHudOverlay Component', () => {
     expect(screen.getByText('Listening · Reading screen...')).toBeTruthy();
   });
 
-  it('collapses to compact dock-only mode and reopens drawer when expand button is clicked', () => {
+  it('collapses to pixel-dock mode and reopens glass transcript box when dock core is clicked', () => {
     render(<MiniHudOverlay {...baseProps} />);
 
-    const collapseBtn = screen.getByRole('button', { name: 'Minimize to orb only' });
+    const collapseBtn = screen.getByRole('button', { name: 'Minimize to pixel dock' });
     fireEvent.click(collapseBtn);
 
     expect(screen.queryByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeNull();
-    expect(screen.getByRole('toolbar', { name: 'Pixel Assistant Dock' })).toBeTruthy();
 
-    const expandDrawerBtn = screen.getByRole('button', { name: 'Open Mini-HUD transcript bubble' });
-    fireEvent.click(expandDrawerBtn);
+    const dockCoreBtn = screen.getByRole('button', { name: 'Open Mini-HUD transcript bubble' });
+    fireEvent.click(dockCoreBtn);
 
     expect(screen.getByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeTruthy();
   });
@@ -105,6 +105,40 @@ describe('MiniHudOverlay Component', () => {
     fireEvent.submit(input.closest('form')!);
 
     expect(onSubmitCommand).toHaveBeenCalledWith('calculate 2 + 2');
+  });
+
+  it('exposes a Cancel control while a command is in flight and keeps the input editable', () => {
+    const onCancelCommand = vi.fn();
+    render(
+      <MiniHudOverlay
+        {...baseProps}
+        isSubmittingCommand
+        onCancelCommand={onCancelCommand}
+      />
+    );
+
+    // Input must stay typable so a stalled request never locks the HUD.
+    const input = screen.getByLabelText('Mini-HUD command prompt');
+    expect((input as HTMLInputElement).disabled).toBe(false);
+    fireEvent.change(input, { target: { value: 'next question' } });
+    expect((input as HTMLInputElement).value).toBe('next question');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel the current request' }));
+    expect(onCancelCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels an in-flight command with the Escape key', () => {
+    const onCancelCommand = vi.fn();
+    render(
+      <MiniHudOverlay
+        {...baseProps}
+        isSubmittingCommand
+        onCancelCommand={onCancelCommand}
+      />
+    );
+
+    fireEvent.keyDown(screen.getByLabelText('Mini-HUD command prompt'), { key: 'Escape' });
+    expect(onCancelCommand).toHaveBeenCalledTimes(1);
   });
 
   it('renders inline approval bar when pendingApproval is present and handles Approve / Reject / Details', () => {
@@ -198,27 +232,26 @@ describe('MiniHudOverlay Component', () => {
     delete (window as unknown as { documentPictureInPicture?: unknown }).documentPictureInPicture;
   });
 
-  it('renders top-center Pixel Assistant Dock beacon, glassmorphic drawer, and live waveform ribbon', () => {
+  it('renders Prism glassmorphism transcript box, pixel dock LEDs, and live waveform ribbon', () => {
     const { container } = render(
       <MiniHudOverlay {...baseProps} recordingState="recording" micAmplitude={0.75} />
     );
 
-    expect(container.querySelector('.mini-hud-floating-dock.is-top-center')).toBeTruthy();
-    expect(container.querySelector('.pixel-assistant-dock.dock-state-recording')).toBeTruthy();
-    expect(container.querySelector('.pixel-dock-beacon.state-recording')).toBeTruthy();
+    expect(container.querySelector('.mini-hud-pill.mini-hud-glass.is-listening')).toBeTruthy();
+    expect(container.querySelector('.pixel-dock.state-recording')).toBeTruthy();
+    expect(container.querySelector('.pixel-dock-led-matrix')).toBeTruthy();
     expect(container.querySelector('.mini-hud-ribbon-wrap.is-live-wave')).toBeTruthy();
+    expect(container.querySelector('.mini-hud-ribbon-svg.ribbon-prism')).toBeTruthy();
   });
 
-  it('allows repositioning via Pixel Assistant Dock in Electron desktop mode without blocking quick buttons and syncs collapse height', () => {
+  it('allows repositioning via pixel dock anchor in Electron desktop mode without blocking the 3 dock buttons', () => {
     const moveWindowBy = vi.fn().mockResolvedValue(undefined);
-    const setMiniHudExpanded = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(window, 'desktopAPI', {
       configurable: true,
       value: {
         isDesktop: true,
         getWindowState: vi.fn(),
         setWindowMode: vi.fn(),
-        setMiniHudExpanded,
         minimizeWindow: vi.fn(),
         closeWindow: vi.fn(),
         moveWindowBy,
@@ -228,12 +261,10 @@ describe('MiniHudOverlay Component', () => {
     });
 
     const { container } = render(<MiniHudOverlay {...baseProps} />);
-    expect(setMiniHudExpanded).toHaveBeenCalledWith(true);
-
-    const dockEl = container.querySelector('.pixel-assistant-dock')!;
+    const dockAnchor = container.querySelector('.mini-hud-pixel-anchor')!;
 
     fireEvent(
-      dockEl,
+      dockAnchor,
       new MouseEvent('pointerdown', {
         bubbles: true,
         screenX: 100,
@@ -256,7 +287,7 @@ describe('MiniHudOverlay Component', () => {
 
     expect(moveWindowBy).toHaveBeenCalledWith(12, 5);
 
-    const micBtn = container.querySelector('.pixel-dock-btn.dock-mic')!;
+    const micBtn = container.querySelector('.pixel-dock-btn.btn-mic')!;
     fireEvent(
       micBtn,
       new MouseEvent('pointerdown', {
@@ -280,40 +311,10 @@ describe('MiniHudOverlay Component', () => {
     fireEvent.pointerUp(window);
 
     expect(moveWindowBy).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Minimize to orb only' }));
-    expect(setMiniHudExpanded).toHaveBeenCalledWith(false);
-
     delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
   });
 
-  it('supports top-center symmetric horizontal and downward dragging in browser mode', () => {
-    const { container } = render(<MiniHudOverlay {...baseProps} />);
-    const dockEl = container.querySelector('.pixel-assistant-dock')!;
-    const floatingAside = container.querySelector('.mini-hud-floating-dock.is-top-center') as HTMLElement;
-
-    fireEvent(
-      dockEl,
-      new MouseEvent('pointerdown', {
-        bubbles: true,
-        clientX: 200,
-        clientY: 20,
-      })
-    );
-    fireEvent(
-      window,
-      new MouseEvent('pointermove', {
-        bubbles: true,
-        clientX: 280,
-        clientY: 65,
-      })
-    );
-    fireEvent.pointerUp(window);
-
-    expect(floatingAside.style.transform).toContain('translate3d(calc(-50% + 80px), 45px, 0)');
-  });
-
-  it('displays Screen Context ACTIVE indicator with active app, immediate disable, thinking state, issue/fix, Retry, and Clear', () => {
+  it('shows actual screen capture status and errors separately from consent', () => {
     const onToggleScreenContext = vi.fn();
     const onRetry = vi.fn();
     const onClear = vi.fn();
@@ -322,6 +323,8 @@ describe('MiniHudOverlay Component', () => {
       <MiniHudOverlay
         {...baseProps}
         isScreenContextEnabled={true}
+        screenCaptureStatus="error"
+        screenCaptureError="Screen Recording permission is denied."
         activeAppName="Visual Studio Code"
         contextIssue="Python TypeError"
         assistantReply="A string is passed where an integer is expected."
@@ -333,8 +336,9 @@ describe('MiniHudOverlay Component', () => {
       />
     );
 
-    expect(screen.getByText('SCREEN CONTEXT ACTIVE')).toBeTruthy();
-    expect(screen.getByText('Visual Studio Code')).toBeTruthy();
+    expect(screen.getByText('SCREEN CAPTURE ERROR')).toBeTruthy();
+    expect(screen.getByText('Screen Recording permission is denied.')).toBeTruthy();
+    expect(screen.queryByText('Visual Studio Code')).toBeNull();
     expect(screen.getByText('Python TypeError')).toBeTruthy();
     expect(screen.getByText(/Wrap argument in int\(\)/i)).toBeTruthy();
 
@@ -351,11 +355,14 @@ describe('MiniHudOverlay Component', () => {
       <MiniHudOverlay
         {...baseProps}
         isScreenContextEnabled={true}
+        screenCaptureStatus="streaming"
         activeAppName="Visual Studio Code"
         isSubmittingCommand={true}
       />
     );
-    expect(screen.getByText(/Analyzing Visual Studio Code context/i)).toBeTruthy();
+    expect(screen.getByText(/Analyzing request/i)).toBeTruthy();
+    expect(screen.getByText('SCREEN CAPTURE LIVE')).toBeTruthy();
+    expect(screen.queryByText('Visual Studio Code')).toBeNull();
   });
 
   it('renders Phase 5 desktop action gate and Emergency Stop inside Mini-HUD cleanly', () => {
@@ -407,5 +414,193 @@ describe('MiniHudOverlay Component', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Emergency Stop desktop actions' }));
     expect(onStop).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts collapsed as movable Pixel Dock in idle desktop mode, wakes on trigger, and auto-returns to dock when idle', () => {
+    vi.useFakeTimers();
+    const moveWindowBy = vi.fn().mockResolvedValue(undefined);
+    const setCompactOrbMode = vi.fn().mockResolvedValue({});
+    const onToggleWakeWord = vi.fn();
+
+    Object.defineProperty(window, 'desktopAPI', {
+      configurable: true,
+      writable: true,
+      value: {
+        isDesktop: true,
+        platform: 'linux',
+        moveWindowBy,
+        setCompactOrbMode,
+      },
+    });
+
+    try {
+      const { rerender } = render(
+        <MiniHudOverlay
+          {...baseProps}
+          wakeWordEnabled={true}
+          wakeActivationSeq={0}
+          onToggleWakeWord={onToggleWakeWord}
+        />
+      );
+
+      // In idle compact mode, only the Pixel Dock is visible (transcript box collapsed)
+      expect(screen.queryByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeNull();
+      expect(setCompactOrbMode).toHaveBeenCalledWith(true);
+
+      // Dragging the Pixel Dock core must move the desktop window without opening the bubble
+      const dockCoreBtn = screen.getByRole('button', { name: 'Open Mini-HUD transcript bubble' });
+      fireEvent(
+        dockCoreBtn,
+        new MouseEvent('pointerdown', {
+          bubbles: true,
+          clientX: 100,
+          clientY: 100,
+          screenX: 100,
+          screenY: 100,
+        })
+      );
+      fireEvent(
+        window,
+        new MouseEvent('pointermove', {
+          bubbles: true,
+          clientX: 140,
+          clientY: 120,
+          screenX: 140,
+          screenY: 120,
+        })
+      );
+      fireEvent.pointerUp(window);
+      fireEvent.click(dockCoreBtn);
+
+      expect(moveWindowBy).toHaveBeenCalledWith(40, 20);
+      expect(screen.queryByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeNull();
+
+      // Wake trigger (e.g., Hey / Tony / Hey Tony / 1 clap) expands the glass transcript box
+      rerender(
+        <MiniHudOverlay
+          {...baseProps}
+          wakeWordEnabled={true}
+          wakeActivationSeq={1}
+          onToggleWakeWord={onToggleWakeWord}
+        />
+      );
+      expect(screen.getByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeTruthy();
+      expect(setCompactOrbMode).toHaveBeenCalledWith(false);
+
+      const wakeBtn = screen.getByRole('button', { name: 'Toggle Hey Tony wake word' });
+      expect(wakeBtn.textContent).toContain('Hey Tony ON');
+      fireEvent.click(wakeBtn);
+      expect(onToggleWakeWord).toHaveBeenCalledTimes(1);
+
+      // When idle with nothing active, it automatically returns to the Pixel Dock
+      act(() => {
+        vi.advanceTimersByTime(6600);
+      });
+      expect(screen.queryByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeNull();
+      expect(setCompactOrbMode).toHaveBeenLastCalledWith(true);
+    } finally {
+      vi.useRealTimers();
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+    }
+  });
+
+  it('resets dock/box back to top-center when "x" key is pressed 2 times outside text inputs', () => {
+    const resetHudPosition = vi.fn().mockResolvedValue({});
+    const moveWindowBy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(window, 'desktopAPI', {
+      configurable: true,
+      writable: true,
+      value: {
+        isDesktop: true,
+        platform: 'linux',
+        moveWindowBy,
+        resetHudPosition,
+      },
+    });
+
+    try {
+      render(<MiniHudOverlay {...baseProps} />);
+
+      // Pressing "x" once must not reset yet
+      fireEvent.keyDown(window, { key: 'x' });
+      expect(resetHudPosition).not.toHaveBeenCalled();
+
+      // Typing "xx" inside the command input must NOT trigger reset
+      const input = screen.getByLabelText('Mini-HUD command prompt');
+      fireEvent.keyDown(input, { key: 'x' });
+      fireEvent.keyDown(input, { key: 'x' });
+      expect(resetHudPosition).not.toHaveBeenCalled();
+
+      // Pressing "x" twice quickly outside inputs snaps back to top-center
+      fireEvent.keyDown(window, { key: 'x' });
+      fireEvent.keyDown(window, { key: 'x' });
+      expect(resetHudPosition).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+    }
+  });
+
+  it('renders file/folder delete permission prompt inside Mini-HUD and requires explicit click', () => {
+    const onConfirmFileDelete = vi.fn();
+    render(
+      <MiniHudOverlay
+        {...baseProps}
+        pendingFileDelete={{
+          deleteToken: 'tok-123',
+          resolvedPath: '/home/user/Desktop/old.txt',
+          targetKind: 'file',
+          message: "Confirm permanent delete of file 'old.txt'.",
+        }}
+        onConfirmFileDelete={onConfirmFileDelete}
+      />
+    );
+
+    expect(screen.getByText('DELETE PERMISSION')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Approve permanent delete' }));
+    expect(onConfirmFileDelete).toHaveBeenCalledWith(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel file delete' }));
+    expect(onConfirmFileDelete).toHaveBeenCalledWith(false);
+  });
+
+  it('dynamically flips transcript box above/below and aligns left/center/right based on dock placement', () => {
+    let placementCb: ((p: { vertical: 'below' | 'above'; horizontal: 'left' | 'center' | 'right' }) => void) | null = null;
+    Object.defineProperty(window, 'desktopAPI', {
+      configurable: true,
+      writable: true,
+      value: {
+        isDesktop: true,
+        platform: 'linux',
+        onDockPlacementChanged: (cb: typeof placementCb) => {
+          placementCb = cb;
+          return () => {
+            placementCb = null;
+          };
+        },
+      },
+    });
+
+    try {
+      const { container } = render(<MiniHudOverlay {...baseProps} />);
+      const aside = container.querySelector('.mini-hud-floating-dock')!;
+      expect(aside.classList.contains('is-place-below')).toBe(true);
+      expect(aside.classList.contains('is-align-center')).toBe(true);
+
+      // Dock first, transcript pill second when below
+      expect(aside.children[0].classList.contains('mini-hud-pixel-anchor')).toBe(true);
+      expect(aside.children[1].classList.contains('mini-hud-pill')).toBe(true);
+
+      act(() => {
+        placementCb?.({ vertical: 'above', horizontal: 'left' });
+      });
+
+      expect(aside.classList.contains('is-place-above')).toBe(true);
+      expect(aside.classList.contains('is-align-left')).toBe(true);
+      // Transcript pill flips above, dock stays anchored below
+      expect(aside.children[0].classList.contains('mini-hud-pill')).toBe(true);
+      expect(aside.children[1].classList.contains('mini-hud-pixel-anchor')).toBe(true);
+    } finally {
+      delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+    }
   });
 });

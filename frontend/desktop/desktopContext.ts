@@ -1,5 +1,4 @@
 import { execFile } from 'child_process';
-import { DesktopCapturer, Display, Rectangle, Screen } from 'electron';
 import {
   detectWindowsLinux,
   detectWindowsMac,
@@ -22,28 +21,6 @@ export interface ExternalWindowInfo {
   unavailableReason?: string;
   bounds?: { x: number; y: number; width: number; height: number };
 }
-
-export interface DesktopScreenshotPayload {
-  imageBase64: string;
-  mimeType: 'image/jpeg';
-  width: number;
-  height: number;
-  byteLength: number;
-  displayId?: string;
-  capturedAt: number;
-}
-
-export interface DesktopContextSnapshot {
-  permissionGranted: boolean;
-  activeWindow: ExternalWindowInfo;
-  screenshot?: DesktopScreenshotPayload;
-  captureError?: string;
-  capturedAt: number;
-}
-
-export const DEFAULT_MAX_SCREENSHOT_BYTES = 900_000;
-export const DEFAULT_CAPTURE_WIDTH = 1280;
-export const DEFAULT_CAPTURE_HEIGHT = 720;
 
 const OWN_WINDOW_TITLE_PREFIX = 'AcademiaAI // Emerald Vortex';
 
@@ -609,30 +586,18 @@ export async function findMatchingWindows(
   return res.windows;
 }
 
-export interface WindowVisibilityHandle {
-  isDestroyed: () => boolean;
-  isVisible: () => boolean;
-  setOpacity: (opacity: number) => void;
-  getBounds: () => Rectangle;
-}
-
-export interface ScreenCaptureDeps {
-  desktopCapturer: Pick<DesktopCapturer, 'getSources'>;
-  screen: Pick<Screen, 'getPrimaryDisplay' | 'getDisplayMatching' | 'getAllDisplays'>;
-  getMainWindow: () => WindowVisibilityHandle | null;
-  detectWindow?: (excludePid?: number) => Promise<ExternalWindowInfo>;
-  getScreenPermissionStatus?: () => string;
-  excludePid?: number;
-  maxBytes?: number;
-}
-
-export class ScreenCaptureManager {
+export class DesktopWindowContextManager {
   private consentGranted = false;
   private lastExternalWindow: ExternalWindowInfo | null = null;
-  private readonly maxBytes: number;
 
-  constructor(private readonly deps: ScreenCaptureDeps) {
-    this.maxBytes = deps.maxBytes ?? DEFAULT_MAX_SCREENSHOT_BYTES;
+  constructor(
+    private readonly deps: {
+      detectWindow?: (excludePid?: number) => Promise<ExternalWindowInfo>;
+      defaultConsent?: boolean;
+      excludePid?: number;
+    }
+  ) {
+    this.consentGranted = Boolean(deps.defaultConsent);
   }
 
   public isConsentGranted(): boolean {
@@ -640,173 +605,25 @@ export class ScreenCaptureManager {
   }
 
   public setConsent(enabled: boolean): { enabled: boolean } {
-    this.consentGranted = Boolean(enabled);
-    if (!this.consentGranted) {
-      // Clear any retained metadata immediately upon revocation
-      this.lastExternalWindow = null;
-    }
-    return { enabled: this.consentGranted };
+    this.consentGranted = enabled;
+    if (!enabled) this.lastExternalWindow = null;
+    return { enabled };
   }
 
   public async getActiveExternalWindow(): Promise<ExternalWindowInfo> {
-    if (!this.consentGranted) {
-      return unavailableWindowFallback('Screen Context is OFF');
-    }
-    const detector = this.deps.detectWindow ?? ((pid?: number) => detectActiveExternalWindow({ excludePid: pid }));
+    if (!this.consentGranted) return unavailableWindowFallback('Screen Context is OFF');
+    const detector =
+      this.deps.detectWindow ??
+      ((pid?: number) => detectActiveExternalWindow({ excludePid: pid }));
     const info = await detector(this.deps.excludePid ?? process.pid);
     if (info.available) {
       this.lastExternalWindow = info;
       return info;
     }
     if (info.unavailableReason) {
-      // Never reuse stale external-window metadata when detection is blocked or unsupported
       this.lastExternalWindow = null;
       return info;
     }
     return this.lastExternalWindow ?? info;
-  }
-
-  public async captureContext(options?: {
-    includeScreenshot?: boolean;
-    maxWidth?: number;
-    maxHeight?: number;
-  }): Promise<DesktopContextSnapshot> {
-    if (!this.consentGranted) {
-      throw new Error('Screen context capture is disabled. Explicit user opt-in is required.');
-    }
-
-    const activeWindow = await this.getActiveExternalWindow();
-    const includeScreenshot = options?.includeScreenshot !== false;
-    const targetWidth = Math.min(1920, Math.max(320, options?.maxWidth ?? DEFAULT_CAPTURE_WIDTH));
-    const targetHeight = Math.min(1080, Math.max(240, options?.maxHeight ?? DEFAULT_CAPTURE_HEIGHT));
-
-    if (!includeScreenshot) {
-      return {
-        permissionGranted: true,
-        activeWindow,
-        capturedAt: Date.now(),
-      };
-    }
-
-    // Abort capture cleanly if consent was revoked while window detection awaited
-    if (!this.consentGranted) {
-      throw new Error('Screen context consent was revoked before capture.');
-    }
-
-    if (this.deps.getScreenPermissionStatus) {
-      const scrStatus = this.deps.getScreenPermissionStatus();
-      if (scrStatus === 'denied' || scrStatus === 'restricted') {
-        return {
-          permissionGranted: true,
-          activeWindow,
-          captureError:
-            'Screen Recording permission is denied or restricted in operating system privacy settings.',
-          capturedAt: Date.now(),
-        };
-      }
-    }
-
-    const win = this.deps.getMainWindow();
-    const canHideOpacity = Boolean(win && !win.isDestroyed() && win.isVisible());
-
-    let sources: Electron.DesktopCapturerSource[] = [];
-    try {
-      if (canHideOpacity && win) {
-        win.setOpacity(0);
-        await new Promise((r) => setTimeout(r, 40));
-      }
-
-      sources = await this.deps.desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width: targetWidth, height: targetHeight },
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Screen capture failed.';
-      return {
-        permissionGranted: true,
-        activeWindow,
-        captureError: msg,
-        capturedAt: Date.now(),
-      };
-    } finally {
-      if (canHideOpacity && win && !win.isDestroyed()) {
-        win.setOpacity(1);
-      }
-    }
-
-    if (!this.consentGranted) {
-      throw new Error('Screen context consent was revoked during capture.');
-    }
-
-    if (!sources || sources.length === 0) {
-      return {
-        permissionGranted: true,
-        activeWindow,
-        captureError: 'No screen capture sources were returned by the operating system.',
-        capturedAt: Date.now(),
-      };
-    }
-
-    // Match the display hosting the active external window if bounds are known
-    let targetDisplay: Display = this.deps.screen.getPrimaryDisplay();
-    if (activeWindow.bounds) {
-      targetDisplay = this.deps.screen.getDisplayMatching(activeWindow.bounds);
-    }
-
-    const matchedSource =
-      sources.find((s) => s.display_id === String(targetDisplay.id)) ?? sources[0];
-
-    let image = matchedSource.thumbnail;
-    const size = image.getSize();
-    if (size.width <= 0 || size.height <= 0) {
-      return {
-        permissionGranted: true,
-        activeWindow,
-        captureError: 'Screen capture returned an empty frame (check OS Screen Recording permissions).',
-        capturedAt: Date.now(),
-      };
-    }
-    if (size.width > targetWidth || size.height > targetHeight) {
-      const scale = Math.min(targetWidth / size.width, targetHeight / size.height);
-      image = image.resize({
-        width: Math.max(1, Math.round(size.width * scale)),
-        height: Math.max(1, Math.round(size.height * scale)),
-        quality: 'good',
-      });
-    }
-
-    let jpegBuffer = image.toJPEG(72);
-    if (jpegBuffer.length > this.maxBytes) {
-      const resizedSmaller = image.resize({
-        width: Math.min(960, image.getSize().width),
-        quality: 'good',
-      });
-      jpegBuffer = resizedSmaller.toJPEG(55);
-      image = resizedSmaller;
-    }
-
-    if (jpegBuffer.length > this.maxBytes) {
-      throw new Error(
-        `Captured screenshot (${jpegBuffer.length} bytes) exceeds maximum allowed limit (${this.maxBytes} bytes).`
-      );
-    }
-
-    const finalSize = image.getSize();
-    const now = Date.now();
-
-    return {
-      permissionGranted: true,
-      activeWindow,
-      screenshot: {
-        imageBase64: jpegBuffer.toString('base64'),
-        mimeType: 'image/jpeg',
-        width: finalSize.width,
-        height: finalSize.height,
-        byteLength: jpegBuffer.length,
-        displayId: matchedSource.display_id || String(targetDisplay.id),
-        capturedAt: now,
-      },
-      capturedAt: now,
-    };
   }
 }

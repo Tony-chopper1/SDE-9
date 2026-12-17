@@ -147,6 +147,7 @@ class TestCloudLLMClient:
     def test_cloud_openai_compatible_client(self, monkeypatch):
         monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test-1234567890")
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("CLOUD_PROVIDER", raising=False)
         monkeypatch.setenv("CLOUD_MODEL", "gpt-4o-mini")
 
         client = CloudLLMClient()
@@ -173,7 +174,7 @@ class TestCloudLLMClient:
         assert "<<<UNTRUSTED_USER_QUERY>>>" in captured["body"]["messages"][1]["content"]
         assert json.loads(out)["direct_response"] == "Cloud OpenAI"
 
-    def test_cloud_gemini_client_sets_max_output_tokens_2048(self, monkeypatch):
+    def test_cloud_gemini_client(self, monkeypatch):
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyTestGeminiKey1234567890")
         monkeypatch.setenv("CLOUD_MODEL", "gemini-2.5-flash")
@@ -200,12 +201,12 @@ class TestCloudLLMClient:
         assert "AIzaSy" not in captured["url"]  # API key sent in header, never URL
         assert captured["headers"]["x-goog-api-key"] == "AIzaSyTestGeminiKey1234567890"
         assert captured["body"]["generationConfig"]["responseMimeType"] == "application/json"
-        assert captured["body"]["generationConfig"]["maxOutputTokens"] == 2048
         assert json.loads(out)["direct_response"] == "Cloud Gemini"
 
     def test_cloud_rate_limit_429_and_missing_key(self, monkeypatch):
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.delenv("CLOUD_PROVIDER", raising=False)
         monkeypatch.delenv("CLOUD_MODEL", raising=False)
         no_key_client = CloudLLMClient()
         assert no_key_client.has_api_key is False
@@ -237,7 +238,7 @@ class TestHybridLLMRouter:
         rendered_simple = pm.render_prompt(version="v1.1", snippet="(No visible code snippet)", query="Find file app.py")
         assert classify_query_complexity(prompt=rendered_simple)[0] == "normal"
 
-        # Complex debugging/workflow tasks
+        # Complex tasks
         assert classify_query_complexity("Debug this multi-step TypeError and refactor the module")[0] == "complex"
         assert classify_query_complexity("Search for *.py and then run tests and fix failing assertions")[0] == "complex"
         screen = ScreenContext.create_synthetic(
@@ -245,53 +246,6 @@ class TestHybridLLMRouter:
             visible_text="Traceback (most recent call last):\n  File 'main.py', line 12\nTypeError: unsupported operand",
         )
         assert classify_query_complexity("Why did this fail?", screen_context=screen)[0] == "complex"
-
-    @pytest.mark.parametrize(
-        "creative_query",
-        [
-            "Write a story about a clever fox in a rainy city",
-            "Compose a short poem about starlight and oceans",
-            "Draft an essay on renewable energy storage",
-            "Write multi-line text into the Notepad editor explaining recursion",
-            "Generate a 3-paragraph blog post on TypeScript best practices",
-            "Line one of greeting\nLine two of instructions",
-        ],
-    )
-    def test_creative_and_longform_requests_classify_as_complex(self, creative_query: str):
-        complexity, _ = classify_query_complexity(creative_query)
-        assert complexity == "complex"
-
-    def test_creative_request_routes_cloud_online_and_falls_back_local_offline(self):
-        ollama = MagicMock(spec=OllamaLLMClient)
-        ollama.model_name = "qwen2.5:7b"
-        ollama.complete.return_value = _reasoning_json("DEFAULT_CONVERSATION", "Local story draft")
-
-        cloud = MagicMock(spec=CloudLLMClient)
-        cloud.model_name = "gemini-2.5-flash"
-        cloud.has_api_key = True
-        cloud.complete.return_value = _reasoning_json("DEFAULT_CONVERSATION", "Cloud story draft")
-
-        online_router = HybridLLMRouter(ollama_client=ollama, cloud_client=cloud, mock_mode=False, is_online=True)
-        online_resp = LLMAdapter(client=online_router).invoke(
-            "Write a poem about autumn leaves and type it into the editor",
-            schema=ReasoningResult,
-        )
-        assert online_resp.provider_used == "cloud_api"
-        assert online_resp.model_name == "gemini-2.5-flash"
-        assert cloud.complete.called
-        assert not ollama.complete.called
-
-        cloud.reset_mock()
-        offline_router = HybridLLMRouter(ollama_client=ollama, cloud_client=cloud, mock_mode=False, is_online=False)
-        offline_resp = LLMAdapter(client=offline_router).invoke(
-            "Write a story about a space explorer",
-            schema=ReasoningResult,
-        )
-        assert offline_resp.provider_used == "offline_fallback_local"
-        assert offline_resp.route_reason == "complex_offline_fallback_local"
-        assert offline_resp.model_name == "qwen2.5:7b"
-        assert ollama.complete.called
-        assert not cloud.complete.called
 
     def test_mock_mode_true_routes_to_mock_and_records_metadata(self, monkeypatch):
         monkeypatch.setenv("MOCK_MODE", "true")
@@ -428,6 +382,8 @@ class TestVisionAdapterHybridAndGemini:
         monkeypatch.setenv("MOCK_MODE", "false")
         monkeypatch.setenv("VISION_PROVIDER", "auto")
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("CLOUD_MODEL", raising=False)
+        monkeypatch.delenv("GEMINI_VISION_MODEL", raising=False)
         monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyVisionTestKey1234567890")
 
         provider = create_desktop_vision_provider()

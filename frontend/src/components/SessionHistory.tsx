@@ -6,6 +6,7 @@ export interface SessionHistoryProps {
   selectedSessionId: string | null;
   onSelectSession: (id: string | null) => void;
   onDeleteSession: (id: string) => void;
+  onClearAllHistory: () => void;
   onDownloadTranscript: (session: RecordingSession) => void;
 }
 
@@ -14,6 +15,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({
   selectedSessionId,
   onSelectSession,
   onDeleteSession,
+  onClearAllHistory,
   onDownloadTranscript,
 }) => {
   const handleDelete = (session: RecordingSession) => {
@@ -27,18 +29,34 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({
 
   return (
     <section className="session-history-card" aria-label="Recording History">
-      <div className="card-header">
-        <div>
+      <div className="card-header history-card-header">
+        <div className="history-card-heading">
           <span className="section-eyebrow">SAVED SESSIONS</span>
           <h2 className="card-title">Recording History</h2>
+          <p className="history-card-description">
+            Pick up where you left off or manage saved transcripts.
+          </p>
         </div>
 
-        <span
-          className="history-count-badge"
-          aria-label={`${history.length} saved recordings`}
-        >
-          {history.length} {history.length === 1 ? 'Session' : 'Sessions'}
-        </span>
+        <div className="history-header-actions">
+          <span
+            className="history-count-badge"
+            aria-label={`${history.length} saved recordings`}
+          >
+            {history.length} {history.length === 1 ? 'Session' : 'Sessions'}
+          </span>
+          {history.length > 0 && (
+            <button
+              type="button"
+              className="history-clear-all-btn"
+              onClick={onClearAllHistory}
+              aria-label="Delete all saved recording history"
+              title="Delete every saved transcript"
+            >
+              Clear all
+            </button>
+          )}
+        </div>
       </div>
 
       {history.length === 0 ? (
@@ -105,9 +123,9 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({
             type="button"
             className="secondary-btn"
             onClick={() => onSelectSession(null)}
-            aria-label="Return to live recording view"
+            aria-label="Close selected transcript preview"
           >
-            ← Back to Live Session
+            Close Transcript Preview
           </button>
         </div>
       )}

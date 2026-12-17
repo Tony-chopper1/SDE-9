@@ -1,57 +1,72 @@
 import React, { useState, useCallback } from 'react';
+import { ContextSubmissionData } from '../api_client';
 import {
-  ContextSubmissionData,
-  TypedVoicebotClient,
-  WindowContextData,
-} from '../api_client';
-import { DesktopContextSnapshot, ExternalWindowInfo } from '../types/desktop';
+  ExternalWindowInfo,
+  VisualCaptureFrame,
+  VisualCaptureSource,
+} from '../types/desktop';
+import { LiveScreenShareStatus } from '../hooks/useLiveScreenShare';
 
 export interface ContextSourcePanelProps {
-  sessionId?: string;
   isScreenContextEnabled: boolean;
   onToggleScreenContext: (enabled: boolean) => void;
-  client?: TypedVoicebotClient;
-  isOffline?: boolean;
   liveExternalWindow?: ExternalWindowInfo | null;
-  liveDesktopSnapshot?: DesktopContextSnapshot | null;
   lastContextAnalysis?: ContextSubmissionData | null;
   onSyncDesktopContext?: () => Promise<void>;
+  isDesktopRuntime?: boolean;
+  screenCaptureStatus?: LiveScreenShareStatus;
+  screenCaptureError?: string | null;
+  lastFrameAt?: number | null;
+  latestPreview?: VisualCaptureFrame | null;
+  captureFps?: number;
+  isModelInferenceBusy?: boolean;
+  inferenceLatencyMs?: number | null;
+  modelInferenceError?: string | null;
+  availableSources?: VisualCaptureSource[];
+  selectedSourceIndex?: number;
+  onPauseObservation?: () => Promise<void>;
+  onResumeObservation?: () => Promise<void>;
+  onRestartObservation?: () => Promise<void>;
+  onSelectSource?: (sourceIndex: number) => Promise<void>;
 }
 
-export const DEFAULT_MOCK_CONTEXT: WindowContextData = {
-  app_name: 'Visual Studio Code',
-  window_title: 'app.py — SDK-9 Voicebot (Mock Context)',
-  app_type: 'ide',
-  visible_snippet: 'def handle_voice_query(query: str):\n    # Context-aware voicebot processing\n    return reason_about_task(query)',
-};
-
 export const ContextSourcePanel: React.FC<ContextSourcePanelProps> = ({
-  sessionId = 'demo-session',
   isScreenContextEnabled,
   onToggleScreenContext,
-  client = new TypedVoicebotClient(),
-  isOffline = false,
   liveExternalWindow = null,
-  liveDesktopSnapshot = null,
   lastContextAnalysis = null,
   onSyncDesktopContext,
+  isDesktopRuntime = false,
+  screenCaptureStatus = 'off',
+  screenCaptureError = null,
+  lastFrameAt = null,
+  latestPreview = null,
+  captureFps = 0,
+  isModelInferenceBusy = false,
+  inferenceLatencyMs = null,
+  modelInferenceError = null,
+  availableSources = [],
+  selectedSourceIndex = 0,
+  onPauseObservation,
+  onResumeObservation,
+  onRestartObservation,
+  onSelectSource,
 }) => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [syncStatus, setSyncStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [syncMessage, setSyncMessage] = useState<string>('');
-  const [isMockSync, setIsMockSync] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState<string | null>(null);
 
   const hasLiveDesktopWindow = Boolean(liveExternalWindow?.available);
   const displayedAppName = hasLiveDesktopWindow
-    ? liveExternalWindow?.appName || DEFAULT_MOCK_CONTEXT.app_name
-    : DEFAULT_MOCK_CONTEXT.app_name;
+    ? liveExternalWindow?.appName || 'Active Desktop'
+    : 'Active Desktop';
   const displayedWindowTitle = hasLiveDesktopWindow
-    ? liveExternalWindow?.windowTitle || DEFAULT_MOCK_CONTEXT.window_title
-    : DEFAULT_MOCK_CONTEXT.window_title;
+    ? liveExternalWindow?.windowTitle || 'Unavailable'
+    : 'Unavailable';
   const displayedAppType = hasLiveDesktopWindow
     ? liveExternalWindow?.appType || 'other'
-    : DEFAULT_MOCK_CONTEXT.app_type || 'ide';
+    : 'other';
 
   const handleTestContextSync = useCallback(async () => {
     if (!isScreenContextEnabled) return;
@@ -59,82 +74,25 @@ export const ContextSourcePanel: React.FC<ContextSourcePanelProps> = ({
     setIsSubmitting(true);
     setSyncStatus('idle');
     setSyncMessage('');
-    setIsMockSync(false);
 
     try {
-      if (onSyncDesktopContext) {
-        await onSyncDesktopContext();
-        setSyncStatus('success');
-        setIsMockSync(isOffline);
-        setSyncMessage('Live desktop context captured (in-memory only) and analyzed.');
-        setLastSyncTime(new Date().toLocaleTimeString());
-        return;
+      if (!onSyncDesktopContext) {
+        throw new Error('Live screen observation is available only in the GNOME Wayland desktop app.');
       }
-
-      const response = await client.submitContext({
-        session_id: sessionId,
-        application: displayedAppName,
-        window_title: displayedWindowTitle,
-        screenshot_consent_granted: true,
-        active_window: {
-          app_name: displayedAppName,
-          window_title: displayedWindowTitle,
-          app_type: displayedAppType,
-          visible_snippet: hasLiveDesktopWindow ? undefined : DEFAULT_MOCK_CONTEXT.visible_snippet,
-        },
-        user_query: 'Current screen query simulation',
-      });
-
-      if (response.success) {
-        setSyncStatus('success');
-        setIsMockSync(false);
-        setSyncMessage(`Backend Connected: Context accepted by server (ID: ${response.data?.context_id})`);
-        setLastSyncTime(new Date().toLocaleTimeString());
-      } else {
-        setSyncStatus('error');
-        setIsMockSync(false);
-        setSyncMessage(response.error?.message || 'Context submission rejected by server');
-      }
+      await onSyncDesktopContext();
+      setSyncStatus('success');
+      setSyncMessage('Screen question sent with the latest authorized visual context.');
+      setLastSyncTime(new Date().toLocaleTimeString());
     } catch (err: unknown) {
-      // Check if this error is due to backend unavailability (network error, failed to fetch, offline)
-      const isNetworkUnreachable =
-        isOffline ||
-        err instanceof TypeError ||
-        (err instanceof Error &&
-          (err.message.toLowerCase().includes('failed to fetch') ||
-           err.message.toLowerCase().includes('network') ||
-           err.message.toLowerCase().includes('connection') ||
-           err.message.toLowerCase().includes('econnrefused') ||
-           err.message.toLowerCase().includes('fetch failed')));
-
-      if (isNetworkUnreachable) {
-        // Backend unavailable: Provide clearly labelled mock/demo response
-        setSyncStatus('success');
-        setIsMockSync(true);
-        setSyncMessage(
-          `Mock Demo Mode: Context processed locally (Backend server offline). Simulated sync accepted for ${DEFAULT_MOCK_CONTEXT.app_name}.`
-        );
-        setLastSyncTime(new Date().toLocaleTimeString());
-      } else {
-        // Actual server API error (e.g. HTTP 400, 500 from responding server)
-        setSyncStatus('error');
-        setIsMockSync(false);
-        const msg = err instanceof Error ? err.message : 'Context sync failed with server error';
-        setSyncMessage(msg);
-      }
+      setSyncStatus('error');
+      const message = err instanceof Error ? err.message : 'Screen context request failed.';
+      setSyncMessage(message);
     } finally {
       setIsSubmitting(false);
     }
   }, [
-    client,
-    displayedAppName,
-    displayedAppType,
-    displayedWindowTitle,
-    hasLiveDesktopWindow,
-    isOffline,
     isScreenContextEnabled,
     onSyncDesktopContext,
-    sessionId,
   ]);
 
   return (
@@ -171,27 +129,44 @@ export const ContextSourcePanel: React.FC<ContextSourcePanelProps> = ({
         <div className="context-off-banner" role="status">
           <div className="context-shield-icon" aria-hidden="true">🛡️</div>
           <div className="context-off-details">
-            <h3 className="context-off-title">Screen context is disabled. Only spoken audio input is captured.</h3>
+            <h3 className="context-off-title">Screen observation is disabled.</h3>
             <p className="context-off-description">
-              Privacy First: No screen contents, window metadata, or OCR text will be collected or processed by the AI engine. You may enable context above if you wish to simulate contextual workspace assistance.
+              No screen frames or application context are collected while this switch is off. Enable it only when you want the assistant to observe your desktop.
             </p>
           </div>
         </div>
       ) : (
-        /* When ON: Live Desktop Capture when running in Electron, else clearly labelled mock context */
+        /* When ON, show only real desktop observation or the platform limitation. */
         <div className="context-active-view">
-          {hasLiveDesktopWindow ? (
+          {isDesktopRuntime ? (
             <div className="context-mock-notice" role="note">
-              <span className="feedback-badge" aria-hidden="true">SCREEN CONTEXT ACTIVE</span>
+              <span className="feedback-badge" aria-hidden="true">
+                {screenCaptureStatus === 'streaming'
+                  ? 'LIVE VISUAL OBSERVATION'
+                  : screenCaptureStatus === 'connecting'
+                    ? 'STARTING SCREEN OBSERVATION'
+                    : screenCaptureStatus === 'paused'
+                      ? 'OBSERVATION PAUSED'
+                    : screenCaptureStatus === 'error'
+                      ? 'SCREEN CAPTURE ERROR'
+                      : screenCaptureStatus === 'fallback'
+                        ? 'OBSERVATION UNAVAILABLE'
+                        : 'SCREEN CONTEXT ON'}
+              </span>
               <p className="mock-notice-text">
-                Real Windows desktop capture is active for this question (screenshots remain in memory only and are never saved to disk).
+                {screenCaptureStatus === 'streaming'
+                  ? 'The authorized PipeWire stream is active. Only sampled, resized preview frames are forwarded for local visual analysis.'
+                  : screenCaptureStatus === 'paused'
+                    ? 'Frame acquisition is paused. Resume observation or turn Screen Context off to close the portal session.'
+                  : screenCaptureError ||
+                    'Screen observation is waiting for the GNOME permission dialog. You can stop it at any time.'}
               </p>
             </div>
           ) : (
             <div className="context-mock-notice" role="note">
-              <span className="mock-badge" aria-hidden="true">MOCK DEMO</span>
+              <span className="feedback-badge" aria-hidden="true">OBSERVATION UNAVAILABLE</span>
               <p className="mock-notice-text">
-                Demonstration mode: Simulated application context is active. No actual screen capture or personal data is recorded.
+                Live screen observation requires the GNOME Wayland desktop app. No simulated screen data is used.
               </p>
             </div>
           )}
@@ -209,47 +184,121 @@ export const ContextSourcePanel: React.FC<ContextSourcePanelProps> = ({
               <span className="context-key">Application Type:</span>
               <span className="context-val">{displayedAppType.toUpperCase()}</span>
             </div>
-            {liveDesktopSnapshot?.screenshot && (
+            {isDesktopRuntime && lastFrameAt && (
               <div className="context-meta-row">
-                <span className="context-key">Memory Frame:</span>
+                <span className="context-key">Latest Frame:</span>
                 <span className="context-val">
-                  {liveDesktopSnapshot.screenshot.width}x{liveDesktopSnapshot.screenshot.height} JPEG (
-                  {Math.round(liveDesktopSnapshot.screenshot.byteLength / 1024)} KB, 0 saved to disk)
+                  {new Date(lastFrameAt).toLocaleTimeString()} · {captureFps} capture FPS
                 </span>
               </div>
             )}
           </div>
 
-          {!hasLiveDesktopWindow ? (
+          {isDesktopRuntime && latestPreview && (
+            <figure className="visual-observation-preview">
+              <img
+                src={`data:image/jpeg;base64,${latestPreview.imageBase64}`}
+                alt="Latest authorized desktop observation preview"
+                width={latestPreview.width}
+                height={latestPreview.height}
+              />
+              <figcaption>
+                Preview {latestPreview.width}x{latestPreview.height} ·{' '}
+                {new Date(latestPreview.capturedAt).toLocaleTimeString()}
+              </figcaption>
+            </figure>
+          )}
+
+          {isDesktopRuntime && (
+            <div className="context-actions-row" aria-label="Visual observation controls">
+              {screenCaptureStatus === 'streaming' && (
+                <button
+                  type="button"
+                  className="secondary-control-btn"
+                  onClick={() => void onPauseObservation?.()}
+                >
+                  Pause observation
+                </button>
+              )}
+              {screenCaptureStatus === 'paused' && (
+                <button
+                  type="button"
+                  className="secondary-control-btn"
+                  onClick={() => void onResumeObservation?.()}
+                >
+                  Resume observation
+                </button>
+              )}
+              {(screenCaptureStatus === 'streaming' || screenCaptureStatus === 'error') && (
+                <button
+                  type="button"
+                  className="secondary-control-btn"
+                  onClick={() => void onRestartObservation?.()}
+                >
+                  Restart observation
+                </button>
+              )}
+              {availableSources.length > 1 && screenCaptureStatus === 'streaming' && (
+                <label className="context-source-select">
+                  Capture source
+                  <select
+                    value={selectedSourceIndex}
+                    onChange={(event) => void onSelectSource?.(Number(event.currentTarget.value))}
+                  >
+                    {availableSources.map((source, index) => {
+                      const sourceName =
+                        source.sourceType === 1 ? 'Monitor' :
+                          source.sourceType === 2 ? 'Window' : 'Display source';
+                      return (
+                        <option key={`${source.nodeId}-${index}`} value={index}>
+                          {sourceName} {index + 1} · {source.width}x{source.height}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </label>
+              )}
+              <button
+                type="button"
+                className="secondary-control-btn"
+                onClick={() => onToggleScreenContext(false)}
+              >
+                Stop observation
+              </button>
+              <span className="context-meta-row" role="status" aria-live="polite">
+                {isModelInferenceBusy
+                  ? 'Local vision inference running…'
+                  : inferenceLatencyMs !== null
+                    ? `Last inference: ${(inferenceLatencyMs / 1000).toFixed(1)}s`
+                    : 'Local vision inference idle'}
+              </span>
+              {modelInferenceError && (
+                <span className="sync-feedback error" role="alert">{modelInferenceError}</span>
+              )}
+            </div>
+          )}
+
+          {lastContextAnalysis && (
             <div className="context-snippet-box">
-              <span className="snippet-label">Simulated Editor Snippet:</span>
-              <pre className="snippet-code" tabIndex={0} aria-label="Visible code snippet">
-                <code>{DEFAULT_MOCK_CONTEXT.visible_snippet}</code>
+              <span className="snippet-label">
+                Grounded Analysis ({lastContextAnalysis.provider || 'vision'}):
+              </span>
+              <pre className="snippet-code" tabIndex={0} aria-label="Latest desktop analysis">
+                <code>
+                  {[
+                    lastContextAnalysis.detected_issue
+                      ? `Issue: ${lastContextAnalysis.detected_issue}`
+                      : null,
+                    lastContextAnalysis.explanation || lastContextAnalysis.screen_understanding,
+                    lastContextAnalysis.suggested_solution
+                      ? `Suggested Fix: ${lastContextAnalysis.suggested_solution}`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join('\n')}
+                </code>
               </pre>
             </div>
-          ) : (
-            lastContextAnalysis && (
-              <div className="context-snippet-box">
-                <span className="snippet-label">
-                  Grounded Analysis ({lastContextAnalysis.provider || 'vision'}):
-                </span>
-                <pre className="snippet-code" tabIndex={0} aria-label="Latest desktop analysis">
-                  <code>
-                    {[
-                      lastContextAnalysis.detected_issue
-                        ? `Issue: ${lastContextAnalysis.detected_issue}`
-                        : null,
-                      lastContextAnalysis.explanation || lastContextAnalysis.screen_understanding,
-                      lastContextAnalysis.suggested_solution
-                        ? `Suggested Fix: ${lastContextAnalysis.suggested_solution}`
-                        : null,
-                    ]
-                      .filter(Boolean)
-                      .join('\n')}
-                  </code>
-                </pre>
-              </div>
-            )
           )}
 
           {/* Contributing Context Sources */}
@@ -257,24 +306,22 @@ export const ContextSourcePanel: React.FC<ContextSourcePanelProps> = ({
             <span className="sources-heading">Contributing Sources:</span>
             <div className="sources-tags-row">
               <span className="source-tag">🎙️ Audio VAD Engine</span>
-              <span className="source-tag">
-                💻 {hasLiveDesktopWindow ? 'Windows Desktop Sensor' : 'Mock Window Sensor'}
-              </span>
+              <span className="source-tag">💻 {hasLiveDesktopWindow ? 'Active Window' : 'Window unavailable'}</span>
               <span className="source-tag">💬 Session History Turns</span>
             </div>
           </div>
 
-          {/* Manual Refresh / Test Context Action */}
+          {/* Explicitly ask the assistant to use the current authorized context. */}
           <div className="context-actions-row">
             <button
               type="button"
               className="context-sync-btn"
               onClick={handleTestContextSync}
               disabled={isSubmitting}
-              aria-label="Test Context Sync with API"
-              title="Send mock context payload to verified API endpoint"
+              aria-label="Ask about current screen"
+              title="Ask the assistant using the latest authorized visual observation"
             >
-              {isSubmitting ? 'Syncing Context...' : '⚡ Test Context Sync'}
+              {isSubmitting ? 'Sending screen question...' : 'Ask about current screen'}
             </button>
 
             {lastSyncTime && (
@@ -285,13 +332,11 @@ export const ContextSourcePanel: React.FC<ContextSourcePanelProps> = ({
           {/* Sync Status Feedback */}
           {syncStatus === 'success' && (
             <div
-              className={`sync-feedback ${isMockSync ? 'mock-demo' : 'success'}`}
+              className="sync-feedback success"
               role="status"
               aria-live="polite"
             >
-              <span className="feedback-badge" aria-hidden="true">
-                {isMockSync ? 'MOCK DEMO' : 'LIVE'}
-              </span>
+              <span className="feedback-badge" aria-hidden="true">LIVE</span>
               <span className="feedback-text">{syncMessage}</span>
             </div>
           )}

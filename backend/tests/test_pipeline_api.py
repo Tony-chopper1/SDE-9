@@ -11,6 +11,12 @@ from backend.main import app
 client = TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def _force_mock_pipeline_env(monkeypatch):
+    monkeypatch.setenv("MOCK_MODE", "true")
+    monkeypatch.setenv("STT_PROVIDER", "mock")
+
+
 def create_test_session():
     response = client.post(
         "/api/v1/sessions",

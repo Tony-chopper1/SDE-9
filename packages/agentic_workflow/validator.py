@@ -7,15 +7,9 @@ and topological sorting for workflow plans.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Dict, List, Optional, Set, Union
 
-from packages.agentic_workflow.models import (
-    _SAFETY_ORDER,
-    ActionPlan,
-    SafetyLevel,
-    WorkflowPlan,
-    WorkflowStep,
-)
+from packages.agentic_workflow.models import ActionPlan, WorkflowPlan, WorkflowStep
 
 
 # ---------------------------------------------------------------------------
@@ -66,14 +60,6 @@ class MissingDependencyError(PlanValidationError):
         )
 
 
-class PolicyViolationError(PlanValidationError):
-    """Raised when a workflow step violates POLICY_MATRIX or registry allow-list rules."""
-
-    def __init__(self, message: str, tool_name: Optional[str] = None) -> None:
-        self.tool_name = tool_name
-        super().__init__(message)
-
-
 # ---------------------------------------------------------------------------
 # Plan Validator
 # ---------------------------------------------------------------------------
@@ -99,10 +85,7 @@ class PlanValidator:
 
     @classmethod
     def validate(
-        cls,
-        plan_or_steps: Union[ActionPlan, WorkflowPlan, List[WorkflowStep]],
-        enforce_policy: bool = False,
-        registry: Optional[Any] = None,
+        cls, plan_or_steps: Union[ActionPlan, WorkflowPlan, List[WorkflowStep]]
     ) -> bool:
         """Validate that all step dependencies exist and form an acyclic graph (DAG).
 
@@ -160,61 +143,6 @@ class PlanValidator:
         for step in steps:
             if colors[step.id] == 0:
                 dfs(step.id)
-
-        if enforce_policy:
-            cls.validate_policy(steps, registry=registry)
-
-        return True
-
-    @classmethod
-    def validate_policy(
-        cls,
-        plan_or_steps: Union[ActionPlan, WorkflowPlan, List[WorkflowStep]],
-        registry: Optional[Any] = None,
-    ) -> bool:
-        """Enforce POLICY_MATRIX and optional registry allow-list on all steps.
-
-        Ensures no step (e.g. produced by a local or cloud LLM) downgrades a
-        tool's ``safety_level`` below its canonical ``POLICY_MATRIX`` level or
-        bypasses ``AWAITING_APPROVAL`` for Level C/D tools.
-        """
-        from packages.agentic_workflow.policy import POLICY_MATRIX, requires_human_approval
-
-        steps = cls._extract_steps(plan_or_steps)
-        for step in steps:
-            if registry is not None and not registry.is_registered(step.tool_name):
-                raise PolicyViolationError(
-                    f"Tool '{step.tool_name}' is not registered in the allow-list.",
-                    tool_name=step.tool_name,
-                )
-
-            policy_entry = POLICY_MATRIX.get(step.tool_name)
-            if policy_entry is not None:
-                step_rank = _SAFETY_ORDER.index(step.safety_level)
-                policy_rank = _SAFETY_ORDER.index(policy_entry.safety_level)
-                if step_rank < policy_rank:
-                    raise PolicyViolationError(
-                        f"Policy violation for tool '{step.tool_name}': step safety level "
-                        f"'{step.safety_level.value}' is lower than required policy level "
-                        f"'{policy_entry.safety_level.value}'.",
-                        tool_name=step.tool_name,
-                    )
-                if policy_entry.requires_approval and not requires_human_approval(step.safety_level):
-                    raise PolicyViolationError(
-                        f"Policy violation for tool '{step.tool_name}': approval-gated tool "
-                        f"cannot bypass AWAITING_APPROVAL.",
-                        tool_name=step.tool_name,
-                    )
-
-            if registry is not None and registry.is_registered(step.tool_name):
-                spec = registry.get_spec(step.tool_name)
-                if _SAFETY_ORDER.index(step.safety_level) < _SAFETY_ORDER.index(spec.safety_level):
-                    raise PolicyViolationError(
-                        f"Policy violation for tool '{step.tool_name}': step safety level "
-                        f"'{step.safety_level.value}' is lower than registry level "
-                        f"'{spec.safety_level.value}'.",
-                        tool_name=step.tool_name,
-                    )
 
         return True
 

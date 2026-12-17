@@ -21,10 +21,19 @@ interface UseVoiceRecorderOptions {
   onSegmentUpdate?: (segment: LiveTranscriptSegment) => void;
   onAudioCaptured?: (audioBlob: Blob, mimeType: string) => void | Promise<void>;
   preferBackendStt?: boolean;
+  autoStopOnSilence?: boolean;
+  silenceTimeoutMs?: number;
 }
 
 export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
-  const { onSessionComplete, onSegmentUpdate, onAudioCaptured, preferBackendStt } = options;
+  const {
+    onSessionComplete,
+    onSegmentUpdate,
+    onAudioCaptured,
+    preferBackendStt,
+    autoStopOnSilence = false,
+    silenceTimeoutMs = 1350,
+  } = options;
   const isDesktopRuntime =
     typeof window !== 'undefined' && Boolean(window.desktopAPI?.isDesktop);
   const shouldPreferBackendStt = preferBackendStt ?? isDesktopRuntime;
@@ -64,10 +73,16 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
   const sessionStartTimeRef = useRef(0);
   const currentSegmentStartTimeRef = useRef(0);
 
-  // AudioContext + AnalyserNode for reactive Emerald Vortex Orb amplitude
+  // AudioContext + AnalyserNode for reactive Emerald Vortex Orb amplitude & optional VAD auto-stop
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const amplitudeRafRef = useRef<number | null>(null);
+  const speechDetectedAtRef = useRef<number | null>(null);
+  const lastVoiceActivityAtRef = useRef<number | null>(null);
+  const recordingOpenedAtRef = useRef<number>(0);
+  const noSpeechTimeoutMsRef = useRef<number | null>(null);
+  const suppressEmptyAudioErrorRef = useRef<boolean>(false);
+  const stopRecordingRef = useRef<(() => Promise<void> | undefined) | null>(null);
 
   const stopAmplitudeMeter = useCallback(() => {
     if (amplitudeRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
@@ -83,6 +98,8 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
       audioContextRef.current = null;
       analyserRef.current = null;
     }
+    speechDetectedAtRef.current = null;
+    lastVoiceActivityAtRef.current = null;
     setMicAmplitude(0);
   }, []);
 
@@ -121,8 +138,40 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
             sumSq += norm * norm;
           }
           const rms = Math.sqrt(sumSq / Math.max(1, dataArray.length));
-          const level = Math.min(1, Math.max(0, rms * 3.2));
+          const level = Math.min(1, Math.max(0, rms * 5.0));
           setMicAmplitude(Number(level.toFixed(2)));
+
+          if (autoStopOnSilence && !isPausedRef.current) {
+            const now = Date.now();
+            if (level >= 0.045) {
+              if (speechDetectedAtRef.current === null) {
+                speechDetectedAtRef.current = now;
+              }
+              lastVoiceActivityAtRef.current = now;
+            } else if (
+              speechDetectedAtRef.current !== null &&
+              lastVoiceActivityAtRef.current !== null &&
+              now - speechDetectedAtRef.current >= 280 &&
+              now - lastVoiceActivityAtRef.current >= silenceTimeoutMs
+            ) {
+              speechDetectedAtRef.current = null;
+              lastVoiceActivityAtRef.current = null;
+              void stopRecordingRef.current?.();
+              return;
+            } else if (
+              speechDetectedAtRef.current === null &&
+              noSpeechTimeoutMsRef.current !== null &&
+              recordingOpenedAtRef.current > 0 &&
+              now - recordingOpenedAtRef.current >= noSpeechTimeoutMsRef.current
+            ) {
+              suppressEmptyAudioErrorRef.current = true;
+              expectBackendAudioRef.current = false;
+              noSpeechTimeoutMsRef.current = null;
+              void stopRecordingRef.current?.();
+              return;
+            }
+          }
+
           if (typeof requestAnimationFrame === 'function') {
             amplitudeRafRef.current = requestAnimationFrame(sample);
           }
@@ -135,7 +184,7 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
         // Ignore AudioContext setup failures (e.g. headless browser restrictions)
       }
     },
-    [stopAmplitudeMeter]
+    [autoStopOnSilence, silenceTimeoutMs, stopAmplitudeMeter]
   );
 
   // Sync with browser Permissions API when available
@@ -325,7 +374,7 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
     }
   }, [onAudioCaptured, onSegmentUpdate, onSessionComplete, shouldPreferBackendStt]);
 
-  const startRecording = useCallback(async () => {
+  const startRecording = useCallback(async (startOptions?: { noSpeechTimeoutMs?: number }) => {
     try {
       setErrorMessage('');
       setLiveTranscript('');
@@ -336,7 +385,14 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
       shouldSaveOnEndRef.current = false;
       isPausedRef.current = false;
       segmentRevisionRef.current = 0;
-      sessionStartTimeRef.current = Date.now();
+      const openedAt = Date.now();
+      sessionStartTimeRef.current = openedAt;
+      recordingOpenedAtRef.current = openedAt;
+      noSpeechTimeoutMsRef.current =
+        typeof startOptions?.noSpeechTimeoutMs === 'number' && startOptions.noSpeechTimeoutMs > 0
+          ? startOptions.noSpeechTimeoutMs
+          : null;
+      suppressEmptyAudioErrorRef.current = false;
       currentSegmentStartTimeRef.current = 0;
       currentSegmentIdRef.current = `seg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
 
@@ -373,7 +429,10 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
           audioChunksRef.current = [];
           const mime = recorder.mimeType || 'audio/webm';
           const expectingAudio = expectBackendAudioRef.current;
+          const suppressEmptyError = suppressEmptyAudioErrorRef.current;
           expectBackendAudioRef.current = false;
+          suppressEmptyAudioErrorRef.current = false;
+          noSpeechTimeoutMsRef.current = null;
 
           const finishStop = () => {
             cleanupStream();
@@ -382,6 +441,11 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
             activeStopResolverRef.current = null;
             resolveStop?.();
           };
+
+          if (suppressEmptyError) {
+            finishStop();
+            return;
+          }
 
           if (onAudioCaptured && capturedChunks.length > 0 && !isPausedRef.current) {
             const audioBlob = new Blob(capturedChunks, { type: mime });
@@ -597,6 +661,10 @@ export function useVoiceRecorder(options: UseVoiceRecorderOptions = {}) {
     setLiveRevision(0);
     return pendingStopPromise;
   }, [cleanupStream, onSessionComplete]);
+
+  useEffect(() => {
+    stopRecordingRef.current = stopRecording;
+  }, [stopRecording]);
 
   // Cleanup on unmount
   useEffect(() => {
