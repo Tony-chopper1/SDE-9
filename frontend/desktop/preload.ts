@@ -7,6 +7,8 @@ export interface DesktopWindowState {
   alwaysOnTop: boolean;
   bounds: { x: number; y: number; width: number; height: number };
   scaleFactor: number;
+  miniExpanded?: boolean;
+  windowPositioningSupported?: boolean;
 }
 
 export interface ExternalWindowInfo {
@@ -63,6 +65,7 @@ export interface DesktopPermissionsStatus {
   screen: 'granted' | 'denied' | 'not-determined' | 'restricted' | 'unknown';
   accessibility: 'granted' | 'denied' | 'unknown';
   automationSupported: boolean;
+  windowPositioningSupported?: boolean;
   notes?: string;
 }
 
@@ -88,6 +91,17 @@ contextBridge.exposeInMainWorld('desktopAPI', {
 
   setWindowMode: (mode: DesktopWindowMode): Promise<DesktopWindowState> => {
     return ipcRenderer.invoke('desktop:set-mode', validateMode(mode)) as Promise<DesktopWindowState>;
+  },
+
+  setMiniHudExpanded: (expanded: boolean): Promise<DesktopWindowState> => {
+    if (typeof expanded !== 'boolean') {
+      throw new Error('Mini-HUD expanded state must be a boolean');
+    }
+    return ipcRenderer.invoke('desktop:set-mini-expanded', expanded) as Promise<DesktopWindowState>;
+  },
+
+  resetDockPosition: (): Promise<DesktopWindowState> => {
+    return ipcRenderer.invoke('desktop:reset-dock-position') as Promise<DesktopWindowState>;
   },
 
   minimizeWindow: (): Promise<void> => {

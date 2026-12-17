@@ -5,6 +5,8 @@ export interface DesktopWindowState {
   alwaysOnTop: boolean;
   bounds: { x: number; y: number; width: number; height: number };
   scaleFactor: number;
+  miniExpanded?: boolean;
+  windowPositioningSupported?: boolean;
 }
 
 export type ExternalAppType = 'ide' | 'browser' | 'terminal' | 'document' | 'other';
@@ -158,6 +160,7 @@ export interface DesktopPermissionsStatus {
   screen: 'granted' | 'denied' | 'not-determined' | 'restricted' | 'unknown';
   accessibility: 'granted' | 'denied' | 'unknown';
   automationSupported: boolean;
+  windowPositioningSupported?: boolean;
   notes?: string;
 }
 
@@ -165,6 +168,8 @@ export interface DesktopAPI {
   isDesktop: boolean;
   platform: string;
   setWindowMode: (mode: DesktopWindowMode) => Promise<DesktopWindowState>;
+  setMiniHudExpanded?: (expanded: boolean) => Promise<DesktopWindowState>;
+  resetDockPosition?: () => Promise<DesktopWindowState>;
   minimizeWindow: () => Promise<void>;
   closeWindow: () => Promise<void>;
   hideWindow?: () => Promise<void>;

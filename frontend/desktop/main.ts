@@ -30,6 +30,15 @@ import {
   DesktopStartupManager,
   resolveDesktopAssetPath,
 } from './appLifecycle';
+import {
+  clampBoundsToWorkArea,
+  computeStudioBounds,
+  computeTopCenterMiniBounds,
+  MINI_DOCK_COLLAPSED_SIZE,
+  MINI_DOCK_EXPANDED_SIZE,
+  resolveBoundsOnDisplayChange,
+  selectActiveDisplay,
+} from './windowBounds';
 
 type DesktopWindowMode = 'mini' | 'studio';
 
@@ -38,16 +47,17 @@ interface DesktopWindowState {
   alwaysOnTop: boolean;
   bounds: { x: number; y: number; width: number; height: number };
   scaleFactor: number;
+  miniExpanded: boolean;
+  windowPositioningSupported: boolean;
 }
 
-const MINI_HUD_SIZE = { width: 510, height: 295 };
-const STUDIO_SIZE = { width: 1180, height: 780 };
-const MINI_MARGIN = 18;
 const ALLOWED_DEV_ORIGINS = new Set(['http://127.0.0.1:5173', 'http://localhost:5173']);
 
 let mainWindow: BrowserWindow | null = null;
 let appTray: Tray | null = null;
 let currentMode: DesktopWindowMode = 'mini';
+let isMiniExpanded = true;
+let hasUserDraggedDock = false;
 let registeredShortcut: string | null = null;
 let startupManager: DesktopStartupManager | null = null;
 
@@ -129,6 +139,7 @@ export interface DesktopPermissionsStatus {
   screen: 'granted' | 'denied' | 'not-determined' | 'restricted' | 'unknown';
   accessibility: 'granted' | 'denied' | 'unknown';
   automationSupported: boolean;
+  windowPositioningSupported: boolean;
   notes?: string;
 }
 
@@ -168,6 +179,7 @@ function getPlatformPermissionsStatus(): DesktopPermissionsStatus {
       screen: scr,
       accessibility: ax,
       automationSupported: ax === 'granted',
+      windowPositioningSupported: true,
       notes: 'macOS desktop actions require Accessibility permission (Phase B/C).',
     };
   }
@@ -181,6 +193,7 @@ function getPlatformPermissionsStatus(): DesktopPermissionsStatus {
       screen: displayServer === 'wayland' ? 'not-determined' : 'unknown',
       accessibility: isX11 ? 'granted' : 'denied',
       automationSupported: isX11,
+      windowPositioningSupported: displayServer !== 'wayland',
       notes:
         displayServer === 'wayland'
           ? 'Wayland session detected: cross-app window control & global hotkeys require X11 or portal support.'
@@ -195,6 +208,7 @@ function getPlatformPermissionsStatus(): DesktopPermissionsStatus {
     screen: 'unknown',
     accessibility: 'granted',
     automationSupported: true,
+    windowPositioningSupported: true,
   };
 }
 
@@ -213,6 +227,10 @@ function refreshTrayMenu(): void {
     onReturnMiniHud: () => {
       lifecycle.showWindow();
       applyWindowMode('mini');
+    },
+    onResetDockPosition: () => {
+      resetDockToActiveDisplay();
+      lifecycle.showWindow();
     },
     onToggleStartup: (enabled) => {
       const updated = getStartupManager().setStartupEnabled(enabled);
@@ -270,56 +288,73 @@ function validateSender(event: IpcMainInvokeEvent): void {
   }
 }
 
-function computeModeBounds(mode: DesktopWindowMode): {
+function getActiveDisplay(): Electron.Display {
+  const primary = screen.getPrimaryDisplay();
+  const allDisplays = screen.getAllDisplays();
+  let cursorPoint: { x: number; y: number } | null = null;
+  try {
+    cursorPoint = screen.getCursorScreenPoint();
+  } catch {
+    cursorPoint = null;
+  }
+  const matched = selectActiveDisplay(allDisplays, primary, cursorPoint);
+  return allDisplays.find((d) => d.id === matched.id) ?? primary;
+}
+
+function getTargetDisplayForCurrentWindow(): Electron.Display {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      return screen.getDisplayMatching(mainWindow.getBounds());
+    } catch {
+      // Fall back to active cursor display
+    }
+  }
+  return getActiveDisplay();
+}
+
+function computeModeBounds(
+  mode: DesktopWindowMode,
+  display?: Electron.Display
+): {
   x: number;
   y: number;
   width: number;
   height: number;
 } {
-  const display = screen.getPrimaryDisplay();
-  const { x: waX, y: waY, width: waW, height: waH } = display.workArea;
-
+  const targetDisplay = display ?? getTargetDisplayForCurrentWindow();
   if (mode === 'mini') {
-    const width = Math.min(MINI_HUD_SIZE.width, waW - MINI_MARGIN * 2);
-    const height = Math.min(MINI_HUD_SIZE.height, waH - MINI_MARGIN * 2);
-    return {
-      width,
-      height,
-      x: Math.round(waX + waW - width - MINI_MARGIN),
-      y: Math.round(waY + waH - height - MINI_MARGIN),
-    };
+    return computeTopCenterMiniBounds(targetDisplay, { expanded: isMiniExpanded });
   }
-
-  const width = Math.min(STUDIO_SIZE.width, Math.max(420, waW - 48));
-  const height = Math.min(STUDIO_SIZE.height, Math.max(520, waH - 48));
-  return {
-    width,
-    height,
-    x: Math.round(waX + (waW - width) / 2),
-    y: Math.round(waY + (waH - height) / 2),
-  };
+  return computeStudioBounds(targetDisplay);
 }
 
-function clampBoundsToWorkArea(bounds: Electron.Rectangle): Electron.Rectangle {
-  const display = screen.getDisplayMatching(bounds);
-  const { x: waX, y: waY, width: waW, height: waH } = display.workArea;
-  const maxX = waX + waW - bounds.width;
-  const maxY = waY + waH - bounds.height;
-  return {
-    ...bounds,
-    x: Math.max(waX, Math.min(maxX, bounds.x)),
-    y: Math.max(waY, Math.min(maxY, bounds.y)),
-  };
+function enforceFloatingAlwaysOnTop(win: BrowserWindow, mode: DesktopWindowMode): void {
+  if (win.isDestroyed()) return;
+  try {
+    win.setAlwaysOnTop(true, 'floating');
+  } catch {
+    // Ignore unsupported platform z-order failures
+  }
+  if (process.platform === 'darwin') {
+    try {
+      win.setVisibleOnAllWorkspaces(mode === 'mini', { visibleOnFullScreen: true });
+    } catch {
+      // Ignore macOS workspace visibility errors
+    }
+  }
 }
 
 function getWindowState(): DesktopWindowState {
   const primary = screen.getPrimaryDisplay();
+  const windowPositioningSupported = detectDisplayServer() !== 'wayland';
   if (!mainWindow || mainWindow.isDestroyed()) {
     return {
       mode: currentMode,
       alwaysOnTop: true,
-      bounds: computeModeBounds(currentMode),
+      bounds: computeModeBounds(currentMode, getActiveDisplay()),
       scaleFactor: primary.scaleFactor,
+      miniExpanded: isMiniExpanded,
+      windowPositioningSupported,
     };
   }
   const bounds = mainWindow.getBounds();
@@ -329,11 +364,16 @@ function getWindowState(): DesktopWindowState {
     alwaysOnTop: mainWindow.isAlwaysOnTop(),
     bounds,
     scaleFactor: matchedDisplay.scaleFactor,
+    miniExpanded: isMiniExpanded,
+    windowPositioningSupported,
   };
 }
 
 function applyWindowMode(mode: DesktopWindowMode): DesktopWindowState {
   currentMode = mode;
+  if (mode === 'mini') {
+    hasUserDraggedDock = false;
+  }
   if (!mainWindow || mainWindow.isDestroyed()) {
     return getWindowState();
   }
@@ -342,24 +382,85 @@ function applyWindowMode(mode: DesktopWindowMode): DesktopWindowState {
     mainWindow.restore();
   }
 
-  const targetBounds = computeModeBounds(mode);
+  const display = mode === 'mini' ? getTargetDisplayForCurrentWindow() : getActiveDisplay();
+  const targetBounds = computeModeBounds(mode, display);
   if (mode === 'mini') {
     mainWindow.setResizable(false);
-    mainWindow.setMinimumSize(180, 120);
+    mainWindow.setMinimumSize(320, MINI_DOCK_COLLAPSED_SIZE.height);
     mainWindow.setHasShadow(false);
     mainWindow.setBounds(targetBounds, false);
-    mainWindow.setAlwaysOnTop(true, 'floating');
   } else {
     mainWindow.setResizable(true);
     mainWindow.setMinimumSize(390, 620);
     mainWindow.setHasShadow(true);
     mainWindow.setBounds(targetBounds, false);
-    mainWindow.setAlwaysOnTop(true, 'floating');
   }
 
+  enforceFloatingAlwaysOnTop(mainWindow, mode);
   mainWindow.show();
   mainWindow.webContents.send('desktop:mode-changed', mode);
   return getWindowState();
+}
+
+function setMiniExpandedState(expanded: boolean): DesktopWindowState {
+  isMiniExpanded = Boolean(expanded);
+  if (!mainWindow || mainWindow.isDestroyed() || currentMode !== 'mini') {
+    return getWindowState();
+  }
+
+  const display = getTargetDisplayForCurrentWindow();
+  const current = mainWindow.getBounds();
+  const targetSize = isMiniExpanded ? MINI_DOCK_EXPANDED_SIZE : MINI_DOCK_COLLAPSED_SIZE;
+
+  const nextBounds = hasUserDraggedDock
+    ? clampBoundsToWorkArea(
+        {
+          x: current.x,
+          y: current.y,
+          width: Math.min(targetSize.width, display.workArea.width - 24),
+          height: Math.min(targetSize.height, display.workArea.height - 24),
+        },
+        display.workArea
+      )
+    : computeTopCenterMiniBounds(display, { expanded: isMiniExpanded });
+
+  mainWindow.setBounds(nextBounds, false);
+  enforceFloatingAlwaysOnTop(mainWindow, 'mini');
+  return getWindowState();
+}
+
+function resetDockToActiveDisplay(): DesktopWindowState {
+  hasUserDraggedDock = false;
+  if (currentMode !== 'mini') {
+    return applyWindowMode('mini');
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const activeDisplay = getActiveDisplay();
+    const targetBounds = computeTopCenterMiniBounds(activeDisplay, { expanded: isMiniExpanded });
+    mainWindow.setBounds(targetBounds, false);
+    enforceFloatingAlwaysOnTop(mainWindow, 'mini');
+  }
+  return getWindowState();
+}
+
+function syncBoundsOnDisplayChange(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const currentBounds = mainWindow.getBounds();
+  const matchedDisplay = screen.getDisplayMatching(currentBounds);
+  const { bounds: nextBounds, resetDraggedFlag } = resolveBoundsOnDisplayChange({
+    mode: currentMode,
+    currentBounds,
+    matchedDisplay,
+    displays: screen.getAllDisplays(),
+    primaryDisplay: screen.getPrimaryDisplay(),
+    hasUserDraggedDock,
+    isMiniExpanded,
+  });
+  if (resetDraggedFlag) {
+    hasUserDraggedDock = false;
+  }
+  mainWindow.setBounds(nextBounds, false);
+  enforceFloatingAlwaysOnTop(mainWindow, currentMode);
 }
 
 function registerGlobalActivationShortcut(): void {
@@ -397,7 +498,8 @@ function registerGlobalActivationShortcut(): void {
 }
 
 function createDesktopWindow(): BrowserWindow {
-  const initialBounds = computeModeBounds('mini');
+  const startupDisplay = getActiveDisplay();
+  const initialBounds = computeModeBounds('mini', startupDisplay);
   const appIconPath = resolveDesktopAssetPath('icon.png', getAssetSearchRoots());
   const win = new BrowserWindow({
     ...initialBounds,
@@ -420,7 +522,17 @@ function createDesktopWindow(): BrowserWindow {
     },
   });
 
-  win.setAlwaysOnTop(true, 'floating');
+  enforceFloatingAlwaysOnTop(win, 'mini');
+
+  win.on('show', () => {
+    enforceFloatingAlwaysOnTop(win, currentMode);
+  });
+
+  win.on('focus', () => {
+    if (currentMode === 'mini') {
+      enforceFloatingAlwaysOnTop(win, 'mini');
+    }
+  });
 
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, url) => {
@@ -461,6 +573,19 @@ function registerIpcHandlers(): void {
       throw new Error('Invalid mode argument');
     }
     return applyWindowMode(rawMode);
+  });
+
+  ipcMain.handle('desktop:set-mini-expanded', (event, rawExpanded: unknown) => {
+    validateSender(event);
+    if (typeof rawExpanded !== 'boolean') {
+      throw new Error('Invalid mini expanded argument');
+    }
+    return setMiniExpandedState(rawExpanded);
+  });
+
+  ipcMain.handle('desktop:reset-dock-position', (event) => {
+    validateSender(event);
+    return resetDockToActiveDisplay();
   });
 
   ipcMain.handle('desktop:minimize', (event) => {
@@ -508,16 +633,26 @@ function registerIpcHandlers(): void {
   ipcMain.handle('desktop:move-by', (event, rawDx: unknown, rawDy: unknown) => {
     validateSender(event);
     if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (detectDisplayServer() === 'wayland') return;
     if (typeof rawDx !== 'number' || typeof rawDy !== 'number') return;
     if (!Number.isFinite(rawDx) || !Number.isFinite(rawDy)) return;
 
     const current = mainWindow.getBounds();
-    const clamped = clampBoundsToWorkArea({
-      ...current,
-      x: current.x + Math.round(rawDx),
-      y: current.y + Math.round(rawDy),
-    });
-    mainWindow.setPosition(clamped.x, clamped.y, false);
+    const targetDisplay = screen.getDisplayMatching(current);
+    const clamped = clampBoundsToWorkArea(
+      {
+        ...current,
+        x: current.x + Math.round(rawDx),
+        y: current.y + Math.round(rawDy),
+      },
+      targetDisplay.workArea
+    );
+    hasUserDraggedDock = true;
+    try {
+      mainWindow.setPosition(clamped.x, clamped.y, false);
+    } catch {
+      // Ignore compositor positioning failures
+    }
   });
 
   ipcMain.handle('desktop:get-state', (event) => {
@@ -636,10 +771,13 @@ app.whenReady().then(() => {
   registerGlobalActivationShortcut();
 
   screen.on('display-metrics-changed', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      const clamped = clampBoundsToWorkArea(mainWindow.getBounds());
-      mainWindow.setBounds(clamped, false);
-    }
+    syncBoundsOnDisplayChange();
+  });
+  screen.on('display-added', () => {
+    syncBoundsOnDisplayChange();
+  });
+  screen.on('display-removed', () => {
+    syncBoundsOnDisplayChange();
   });
 
   if (isSmokeTest && mainWindow) {

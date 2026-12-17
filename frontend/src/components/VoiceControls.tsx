@@ -3,6 +3,7 @@ import { RecordingState, MicPermissionState } from '../types/speech';
 import { EventStreamStatus } from '../api_client';
 import { EmeraldVortexOrb, VortexOrbState } from './EmeraldVortexOrb';
 import { PlanStatus } from '../types/workflow';
+import { TTSProviderKind } from '../hooks/useSpeechOutput';
 
 export interface VoiceControlsProps {
   isRecording: boolean;
@@ -33,6 +34,7 @@ export interface VoiceControlsProps {
   assistantReply?: string | null;
   voiceReplyEnabled?: boolean;
   isSpeaking?: boolean;
+  ttsProvider?: TTSProviderKind;
   onToggleVoiceReply?: () => void;
   onStopSpeaking?: () => void;
 }
@@ -60,6 +62,7 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
   assistantReply = null,
   voiceReplyEnabled = false,
   isSpeaking = false,
+  ttsProvider = 'idle',
   onToggleVoiceReply,
   onStopSpeaking,
 }) => {
@@ -336,10 +339,22 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
                     : 'Voice OFF: spoken replies disabled'
               }
               aria-pressed={voiceReplyEnabled}
-              title={isSpeaking ? 'Barge-in: Stop speaking immediately' : 'Toggle SpeechSynthesis replies'}
+              title={
+                isSpeaking
+                  ? 'Barge-in: Stop speaking immediately'
+                  : ttsProvider === 'kokoro'
+                    ? 'Toggle Kokoro Neural TTS replies'
+                    : 'Toggle spoken assistant replies'
+              }
             >
               <span aria-hidden="true">{isSpeaking ? '⏹' : voiceReplyEnabled ? '🔊' : '🔇'}</span>{' '}
-              {isSpeaking ? 'Barge-In' : voiceReplyEnabled ? 'Voice ON' : 'Voice OFF'}
+              {isSpeaking
+                ? 'Barge-In'
+                : voiceReplyEnabled
+                  ? ttsProvider === 'kokoro'
+                    ? 'Neural ON'
+                    : 'Voice ON'
+                  : 'Voice OFF'}
             </button>
           )}
         </form>

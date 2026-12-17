@@ -736,5 +736,29 @@ describe('TypedVoicebotClient', () => {
         body: JSON.stringify({ new_parameters: { path: 'notes.md' } }),
       });
     });
+
+    it('synthesizes neural TTS WAV audio and reads provider/voice headers', async () => {
+      const mockBlob = new Blob(['RIFF'], { type: 'audio/wav' });
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: {
+          get: (name: string) =>
+            name === 'X-TTS-Provider' ? 'kokoro' : name === 'X-TTS-Voice' ? 'af_sky' : null,
+        },
+        blob: async () => mockBlob,
+      } as unknown as Response);
+
+      const res = await client.synthesizeSpeech({ text: 'Hello world', voice: 'af_sky', speed: 1.1 });
+      expect(fetchSpy).toHaveBeenCalledWith(`${mockBaseUrl}/tts/synthesize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Hello world', voice: 'af_sky', speed: 1.1 }),
+        signal: undefined,
+      });
+      expect(res.provider).toBe('kokoro');
+      expect(res.voice).toBe('af_sky');
+      expect(res.audioBlob).toBe(mockBlob);
+    });
   });
 });

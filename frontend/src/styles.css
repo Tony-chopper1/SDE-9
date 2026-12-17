@@ -2528,29 +2528,268 @@ html, body {
   max-width: calc(100vw - 24px);
 }
 
+.mini-hud-floating-dock.is-top-center {
+  top: 12px;
+  left: 50%;
+  right: auto;
+  bottom: auto;
+  transform: translate3d(-50%, 0, 0);
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: min(544px, calc(100vw - 20px));
+  max-width: calc(100vw - 16px);
+}
+
 .mini-hud-floating-dock.is-pip-hosted {
   position: static;
+  transform: none !important;
   width: 100%;
   height: 100%;
-  justify-content: flex-end;
-  padding: 12px;
+  justify-content: flex-start;
+  align-items: center;
+  padding: 8px;
+}
+
+/* Top-Center Collapsible Black Pixel Assistant Dock */
+.pixel-assistant-dock {
+  width: 100%;
+  min-height: 54px;
+  padding: 7px 11px;
+  border-radius: 999px;
+  background: linear-gradient(155deg, rgba(6, 9, 13, 0.90) 0%, rgba(11, 17, 24, 0.84) 100%);
+  backdrop-filter: blur(24px) saturate(165%);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.72),
+    0 0 22px rgba(16, 185, 129, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: grab;
+  user-select: none;
+}
+
+.pixel-assistant-dock.dock-state-recording {
+  border-color: rgba(34, 197, 94, 0.72);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.74),
+    0 0 26px rgba(34, 197, 94, 0.34),
+    inset 0 1px 0 rgba(167, 243, 208, 0.24);
+}
+
+.pixel-assistant-dock.dock-state-speaking {
+  border-color: rgba(45, 212, 191, 0.72);
+}
+
+.pixel-assistant-dock.dock-state-awaiting_approval {
+  border-color: rgba(251, 191, 36, 0.72);
+}
+
+.pixel-assistant-dock.dock-state-error {
+  border-color: rgba(251, 113, 133, 0.72);
+}
+
+.pixel-dock-lead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pixel-dock-grip {
+  display: grid;
+  grid-template-columns: repeat(2, 3px);
+  gap: 2.5px;
+  flex-shrink: 0;
+  opacity: 0.65;
+}
+
+.pixel-dot {
+  width: 3px;
+  height: 3px;
+  border-radius: 1px;
+  background-color: #94a3b8;
+}
+
+.pixel-dock-beacon {
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  background: radial-gradient(circle at 35% 35%, #34d399 0%, #065f46 70%, #020617 100%);
+  border: 1px solid rgba(110, 231, 183, 0.65);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.pixel-dock-beacon.state-planning {
+  background: radial-gradient(circle at 35% 35%, #38bdf8 0%, #075985 75%);
+  border-color: rgba(125, 211, 252, 0.75);
+}
+
+.pixel-dock-beacon.state-paused,
+.pixel-dock-beacon.state-awaiting_approval {
+  background: radial-gradient(circle at 35% 35%, #fbbf24 0%, #78350f 75%);
+  border-color: rgba(253, 230, 138, 0.75);
+}
+
+.pixel-dock-beacon.state-error {
+  background: radial-gradient(circle at 35% 35%, #fb7185 0%, #881337 75%);
+  border-color: rgba(253, 164, 175, 0.75);
+}
+
+.pixel-beacon-core {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  background-color: #ecfdf5;
+}
+
+.pixel-dock-status-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.pixel-dock-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pixel-dock-status-text {
+  font-size: 12px;
+  font-weight: 700;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pixel-dock-subtitle {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 9px;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pixel-dock-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.pixel-dock-screen-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pixel-dock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: rgba(15, 23, 34, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.pixel-dock-btn:hover {
+  background: rgba(45, 212, 191, 0.16);
+  border-color: rgba(110, 231, 183, 0.58);
+  color: #ffffff;
+}
+
+.pixel-dock-btn.is-active {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.36), rgba(4, 120, 87, 0.72));
+  border-color: rgba(110, 231, 183, 0.85);
+  color: #ffffff;
+  box-shadow: 0 0 12px rgba(34, 197, 94, 0.36);
+}
+
+.pixel-dock-btn.is-paused {
+  background: rgba(180, 83, 9, 0.55);
+  border-color: rgba(251, 191, 36, 0.72);
+  color: #fef3c7;
+}
+
+.pixel-dock-btn.is-speaking {
+  background: rgba(190, 18, 60, 0.72);
+  border-color: rgba(251, 113, 133, 0.85);
+  color: #ffffff;
+}
+
+.pixel-dock-btn.is-denied {
+  border-color: rgba(251, 113, 133, 0.75);
+}
+
+.pixel-dock-icon-btn {
+  height: 30px;
+  min-width: 28px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 34, 0.75);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  color: #cbd5e1;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.pixel-dock-icon-btn:hover:not(:disabled) {
+  background: rgba(45, 212, 191, 0.16);
+  border-color: rgba(110, 231, 183, 0.58);
+  color: #ffffff;
+}
+
+.pixel-dock-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.pixel-dock-window-controls {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
 }
 
 .mini-hud-pill {
   position: relative;
   width: min(352px, calc(100vw - 134px));
-  background: linear-gradient(155deg, rgba(14, 22, 29, 0.86) 0%, rgba(6, 10, 15, 0.90) 100%);
-  backdrop-filter: blur(18px) saturate(140%);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
-  border: 1px solid rgba(52, 211, 153, 0.42);
+  background: linear-gradient(155deg, rgba(11, 18, 26, 0.78) 0%, rgba(6, 10, 15, 0.86) 100%);
+  backdrop-filter: blur(24px) saturate(165%);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+  border: 1px solid rgba(52, 211, 153, 0.36);
   border-radius: 16px;
   box-shadow:
-    0 16px 38px rgba(0, 0, 0, 0.72),
-    0 0 26px rgba(16, 185, 129, 0.22),
-    inset 0 1px 0 rgba(167, 243, 208, 0.16);
+    0 18px 42px rgba(0, 0, 0, 0.68),
+    0 0 24px rgba(16, 185, 129, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
   padding: 10px 13px 24px 13px;
   color: var(--text-primary);
   overflow: visible;
+}
+
+.mini-hud-pill.mini-hud-drawer {
+  width: 100%;
 }
 
 .mini-hud-pill.is-awaiting-approval {
@@ -2664,9 +2903,9 @@ html, body {
 }
 
 .mini-hud-ctrl-btn:hover {
-  background-color: var(--bg-muted);
-  border-color: var(--border-subtle);
-  color: var(--text-primary);
+  background-color: rgba(45, 212, 191, 0.16);
+  border-color: rgba(110, 231, 183, 0.42);
+  color: #ffffff;
 }
 
 .mini-hud-context-strip {
@@ -3097,10 +3336,29 @@ html, body {
   .mini-hud-floating-dock {
     right: 10px;
     bottom: 12px;
-    gap: 10px;
+    gap: 8px;
+  }
+  .mini-hud-floating-dock.is-top-center {
+    top: 8px;
+    left: 50%;
+    right: auto;
+    bottom: auto;
+    width: calc(100vw - 12px);
+  }
+  .pixel-assistant-dock {
+    flex-wrap: wrap;
+    border-radius: 16px;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .pixel-dock-btn-label {
+    display: none;
   }
   .mini-hud-pill {
     width: min(275px, calc(100vw - 110px));
+  }
+  .mini-hud-pill.mini-hud-drawer {
+    width: 100%;
   }
 }
 
@@ -3131,6 +3389,32 @@ body.desktop-mini-mode .mini-hud-stage-backdrop {
 .mini-hud-floating-dock.is-desktop-window {
   right: 14px;
   bottom: 14px;
+}
+
+.mini-hud-floating-dock.is-desktop-window.is-top-center {
+  top: 8px;
+  left: 50%;
+  right: auto;
+  bottom: auto;
+  transform: translateX(-50%);
+  width: calc(100vw - 16px);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .pixel-assistant-dock,
+  .mini-hud-pill {
+    background: var(--bg-card);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pixel-dock-beacon,
+  .mini-hud-ribbon-svg .ribbon-wave-primary,
+  .thinking-dot {
+    animation: none;
+  }
 }
 
 body.desktop-studio-mode .app-topbar {
