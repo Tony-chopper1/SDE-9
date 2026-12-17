@@ -3,6 +3,7 @@
 Backend Speech-to-Text Service.
 
 Supports mock, local Whisper, and OpenAI-compatible transcription.
+Includes thread-safe, configuration-keyed local Whisper caching and warmup.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import base64
 import binascii
 import os
+import threading
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -43,6 +45,7 @@ ALLOWED_AUDIO_MIME_EXTENSIONS: Dict[str, str] = {
 def decode_and_validate_audio(audio_base64: str) -> bytes:
     """Decode and validate a Base64-encoded audio recording."""
     raw = (audio_base64 or "").strip()
+
     if raw.startswith("data:") and "," in raw:
         raw = raw.split(",", 1)[1]
 
@@ -80,7 +83,13 @@ class STTProviderConfig:
         mock_mode = raw_mock in {"true", "1", "yes", "on"}
 
         provider = os.getenv("STT_PROVIDER", "auto").strip().lower()
-        if provider not in {"auto", "local_whisper", "openai", "mock"}:
+
+        if provider not in {
+            "auto",
+            "local_whisper",
+            "openai",
+            "mock",
+        }:
             raise ValueError(
                 "STT_PROVIDER must be auto, local_whisper, openai, or mock"
             )
@@ -102,7 +111,10 @@ class STTProviderConfig:
         try:
             timeout_s = max(
                 2.0,
-                min(60.0, float(os.getenv("STT_TIMEOUT_SECONDS", "20.0"))),
+                min(
+                    60.0,
+                    float(os.getenv("STT_TIMEOUT_SECONDS", "20.0")),
+                ),
             )
         except ValueError:
             timeout_s = 20.0
@@ -128,7 +140,69 @@ class SpeechTranscriptionService:
         self.fallback_transcriber = (
             fallback_transcriber or FakeTranscriberService()
         )
+
+        # Optional explicitly injected transcriber.
         self.local_transcriber = local_transcriber
+
+        # Cache local Whisper instances by configuration.
+        self._local_transcriber_cache: Dict[
+            str, LocalOpenWhisperTranscriber
+        ] = {}
+
+        # Protect cache access and creation across threads.
+        self._local_transcriber_lock = threading.RLock()
+
+    def _get_local_transcriber(
+        self,
+        config: Optional[LocalWhisperConfig] = None,
+    ) -> LocalOpenWhisperTranscriber:
+        """Return the cached transcriber for the given configuration."""
+        local_config = config or LocalWhisperConfig.from_env()
+        cache_key = repr(local_config)
+
+        with self._local_transcriber_lock:
+            cached = self._local_transcriber_cache.get(cache_key)
+
+            if cached is not None:
+                return cached
+
+            if self.local_transcriber is not None:
+                transcriber = self.local_transcriber
+                self.local_transcriber = None
+            else:
+                transcriber = LocalOpenWhisperTranscriber(
+                    config=local_config
+                )
+
+            self._local_transcriber_cache[cache_key] = transcriber
+            return transcriber
+
+    def warmup_local_whisper(self) -> bool:
+        """
+        Warm up local Whisper before the first transcription request.
+
+        Mock mode and OpenAI-only mode do not load local model weights.
+        """
+        provider_config = STTProviderConfig.from_env()
+
+        if provider_config.mock_mode:
+            return False
+
+        selected_provider = provider_config.provider
+
+        if selected_provider == "mock":
+            return False
+
+        if selected_provider == "auto":
+            selected_provider = (
+                "openai" if provider_config.api_key else "local_whisper"
+            )
+
+        if selected_provider != "local_whisper":
+            return False
+
+        transcriber = self._get_local_transcriber()
+        return bool(transcriber.warmup())
 
     def _mock_result(
         self,
@@ -140,11 +214,17 @@ class SpeechTranscriptionService:
             audio_bytes,
             phrase_index=phrase_index,
         )
-        text = " ".join(s.text for s in segments).strip() or "No speech detected"
+
+        text = (
+            " ".join(s.text for s in segments).strip()
+            or "No speech detected"
+        )
 
         return {
             "text": text,
-            "segments": [s.model_dump(mode="json") for s in segments],
+            "segments": [
+                s.model_dump(mode="json") for s in segments
+            ],
             "confidence": segments[0].confidence if segments else 0.0,
             "provider": "mock_fallback" if is_fallback else "mock",
             "model_name": "fake-transcriber-v1",
@@ -160,26 +240,29 @@ class SpeechTranscriptionService:
         phrase_index: int,
         language: str,
     ) -> Dict[str, Any]:
-        if self.local_transcriber is None:
-            local_config = LocalWhisperConfig.from_env()
-            self.local_transcriber = LocalOpenWhisperTranscriber(
-                config=local_config
-            )
+        local_config = LocalWhisperConfig.from_env()
+        transcriber = self._get_local_transcriber(local_config)
 
-        segments = self.local_transcriber.transcribe(
+        segments = transcriber.transcribe(
             audio_bytes,
             phrase_index=phrase_index,
             mime_type=mime_type,
             language=language,
         )
-        text = " ".join(s.text for s in segments).strip() or "No speech detected"
+
+        text = (
+            " ".join(s.text for s in segments).strip()
+            or "No speech detected"
+        )
 
         return {
             "text": text,
-            "segments": [s.model_dump(mode="json") for s in segments],
+            "segments": [
+                s.model_dump(mode="json") for s in segments
+            ],
             "confidence": segments[0].confidence if segments else 0.0,
             "provider": "local_whisper",
-            "model_name": LocalWhisperConfig.from_env().model_size,
+            "model_name": local_config.model_size,
             "is_fallback": False,
             "mock_mode": False,
             "received_bytes": len(audio_bytes),
@@ -198,17 +281,24 @@ class SpeechTranscriptionService:
 
         clean_mime = (mime_type or "audio/webm").strip().lower()
         base_mime = clean_mime.split(";", 1)[0]
+
         filename = ALLOWED_AUDIO_MIME_EXTENSIONS.get(
             clean_mime,
-            ALLOWED_AUDIO_MIME_EXTENSIONS.get(base_mime, "audio.webm"),
+            ALLOWED_AUDIO_MIME_EXTENSIONS.get(
+                base_mime,
+                "audio.webm",
+            ),
         )
 
         if cfg.mock_mode or cfg.provider == "mock":
             return self._mock_result(audio_bytes, phrase_index)
 
         selected_provider = cfg.provider
+
         if selected_provider == "auto":
-            selected_provider = "openai" if cfg.api_key else "local_whisper"
+            selected_provider = (
+                "openai" if cfg.api_key else "local_whisper"
+            )
 
         if selected_provider == "local_whisper":
             try:
@@ -223,6 +313,7 @@ class SpeechTranscriptionService:
                     "Local STT failed: %s",
                     type(exc).__name__,
                 )
+
                 return self._mock_result(
                     audio_bytes,
                     phrase_index,
@@ -234,6 +325,7 @@ class SpeechTranscriptionService:
                 _stt_logger.warning(
                     "OpenAI STT selected without an API key"
                 )
+
                 return self._mock_result(
                     audio_bytes,
                     phrase_index,
@@ -241,22 +333,35 @@ class SpeechTranscriptionService:
                 )
 
             url = f"{cfg.base_url}/audio/transcriptions"
-            headers = {"Authorization": f"Bearer {cfg.api_key}"}
-            files = {"file": (filename, audio_bytes, base_mime)}
-            data = {"model": cfg.model, "language": language}
+            headers = {
+                "Authorization": f"Bearer {cfg.api_key}"
+            }
+
+            files = {
+                "file": (filename, audio_bytes, base_mime)
+            }
+
+            data = {
+                "model": cfg.model,
+                "language": language,
+            }
 
             try:
-                with httpx.Client(timeout=cfg.timeout_seconds) as client:
+                with httpx.Client(
+                    timeout=cfg.timeout_seconds
+                ) as client:
                     response = client.post(
                         url,
                         headers=headers,
                         files=files,
                         data=data,
                     )
+
                     response.raise_for_status()
                     payload = response.json()
 
                 text = str(payload.get("text", "")).strip()
+
                 segment = TranscriptSegment(
                     id="stt-whisper-1",
                     text=text or "No speech detected",
@@ -269,7 +374,9 @@ class SpeechTranscriptionService:
 
                 return {
                     "text": segment.text,
-                    "segments": [segment.model_dump(mode="json")],
+                    "segments": [
+                        segment.model_dump(mode="json")
+                    ],
                     "confidence": segment.confidence,
                     "provider": "openai_whisper",
                     "model_name": cfg.model,
@@ -283,13 +390,22 @@ class SpeechTranscriptionService:
                     "OpenAI STT failed: %s",
                     type(exc).__name__,
                 )
+
                 return self._mock_result(
                     audio_bytes,
                     phrase_index,
                     is_fallback=True,
                 )
 
-        raise ValueError(f"Unsupported STT provider: {selected_provider}")
+        raise ValueError(
+            f"Unsupported STT provider: {selected_provider}"
+        )
 
 
+# Shared application-level transcription service.
 stt_service = SpeechTranscriptionService()
+
+
+def warmup_local_whisper() -> bool:
+    """Warm up the shared application's local Whisper model."""
+    return stt_service.warmup_local_whisper()

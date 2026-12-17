@@ -2,14 +2,16 @@
 """
 SDK-9 AI Voice Co-Pilot - Backend Gateway
 Week 3: Health aggregation, rate limiting, request tracing,
-hybrid LLM routing and chat API.
+hybrid LLM routing, chat API, and local model warmup.
 """
 
 import importlib.util
 import logging
 import os
+import threading
 import time
 from collections import deque
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import httpx
@@ -19,12 +21,17 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from backend.api.assistant import assistant_router
 from backend.api.sessions import router as session_router
 from backend.api.events import router as event_router
 from backend.api.pipeline import router as pipeline_router
 from backend.api.approvals import router as approvals_router
 from backend.api.context import router as context_router
 from backend.api.stt import router as stt_router
+from backend.api.tts import tts_router
+
+from backend.services.stt_service import warmup_local_whisper
+from backend.services.tts_service import tts_service
 
 from backend.schemas.api_schemas import (
     StandardResponse,
@@ -43,23 +50,90 @@ load_dotenv()
 
 mock_mode_value = os.getenv("MOCK_MODE", "true").strip().lower()
 
-if mock_mode_value not in {"true", "1", "yes", "false", "0", "no"}:
+if mock_mode_value not in {
+    "true",
+    "1",
+    "yes",
+    "false",
+    "0",
+    "no",
+}:
     raise ValueError("MOCK_MODE must be true or false")
 
 
 def mock_mode_enabled() -> bool:
     return os.getenv("MOCK_MODE", "true").strip().lower() in {
-        "true", "1", "yes", "on"
+        "true",
+        "1",
+        "yes",
+        "on",
     }
 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("backend.gateway")
 
+
+# ---------------------------------------------------------
+# Local model startup warmup
+# ---------------------------------------------------------
+
+def _warmup_local_models() -> None:
+    """Load local Whisper and Kokoro models in the background."""
+
+    try:
+        if warmup_local_whisper():
+            logger.info("Local Whisper warmup completed")
+        else:
+            logger.info("Local Whisper warmup skipped")
+    except Exception:
+        logger.exception("Local Whisper warmup failed")
+
+    try:
+        if tts_service.warmup():
+            logger.info("Local Kokoro TTS warmup completed")
+        else:
+            logger.info("Local Kokoro TTS warmup skipped")
+    except Exception:
+        logger.exception("Local Kokoro TTS warmup failed")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Start local model warmup without blocking API startup."""
+
+    should_warmup = (
+        not mock_mode_enabled()
+        and not os.getenv("PYTEST_CURRENT_TEST")
+    )
+
+    if should_warmup:
+        warmup_thread = threading.Thread(
+            target=_warmup_local_models,
+            name="sdk9-model-warmup",
+            daemon=True,
+        )
+
+        warmup_thread.start()
+
+        logger.info("Local model warmup started in background")
+    else:
+        logger.info(
+            "Local model warmup skipped: mock mode or pytest"
+        )
+
+    yield
+
+
+# ---------------------------------------------------------
+# FastAPI application
+# ---------------------------------------------------------
+
 app = FastAPI(
     title="SDK-9 Voicebot API",
     version="1.1.0",
     description="API Gateway for AI Voice Co-Pilot",
+    lifespan=lifespan,
 )
 
 app.state.mock_mode = mock_mode_enabled()
@@ -387,6 +461,8 @@ app.include_router(pipeline_router)
 app.include_router(approvals_router)
 app.include_router(context_router)
 app.include_router(stt_router)
+app.include_router(tts_router)
+app.include_router(assistant_router)
 
 
 # ---------------------------------------------------------
