@@ -89,6 +89,16 @@ from packages.audio.vad import (
     MockVAD,
     SimpleVADDetector,
 )
+from packages.audio.vad_calibration import (
+    BargeInDecision,
+    BargeInDetector,
+    CalibratedSpeechVAD,
+    ClipGateResult,
+    FrameAcousticMetrics,
+    VADConfig,
+    analyze_frame_acoustics,
+    gate_audio_clip,
+)
 
 __all__ = [
     # Team starter interfaces
@@ -110,6 +120,15 @@ __all__ = [
     "BaseVAD",
     "MockVAD",
     "EnergyVAD",
+    # Calibrated Speech/Transient VAD & Shared Config
+    "VADConfig",
+    "FrameAcousticMetrics",
+    "analyze_frame_acoustics",
+    "CalibratedSpeechVAD",
+    "BargeInDecision",
+    "BargeInDetector",
+    "ClipGateResult",
+    "gate_audio_clip",
     # Device management (Week 2 D8-9)
     "PermissionState",
     "DeviceInfo",
