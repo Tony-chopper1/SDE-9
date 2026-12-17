@@ -559,6 +559,60 @@ class ContextBuilderConfig(BaseModel):
     relevance_threshold: float = Field(default=0.05, ge=0.0, le=1.0, description="Minimum relevance score for context inclusion.")
 
 
+class ScreenAnnotation(BaseModel):
+    """Normalized visual overlay annotation in 0..1000 screen coordinate space."""
+    model_config = ConfigDict(extra="ignore")
+
+    kind: Literal["circle", "box", "arrow", "line"] = Field(
+        default="box",
+        description="Annotation shape type ('circle', 'box', 'arrow', or 'line').",
+    )
+    x: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Normalized horizontal coordinate (0..1000).",
+    )
+    y: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Normalized vertical coordinate (0..1000).",
+    )
+    width: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Normalized region width (0..1000).",
+    )
+    height: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000.0,
+        description="Normalized region height (0..1000).",
+    )
+    from_x: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1000.0,
+        description="Optional normalized origin X coordinate (0..1000) for arrow/line annotations.",
+    )
+    from_y: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1000.0,
+        description="Optional normalized origin Y coordinate (0..1000) for arrow/line annotations.",
+    )
+    label: Optional[str] = Field(
+        default=None,
+        description="Optional short human-readable label for the annotation.",
+    )
+    color: Optional[str] = Field(
+        default=None,
+        description="Optional CSS/hex color hint for rendering.",
+    )
+
+
 class DesktopAnalysisResult(BaseModel):
     """Structured grounded visual + contextual desktop analysis returned in Phase 4 (advisory only)."""
     model_config = ConfigDict(extra="ignore")
@@ -586,6 +640,10 @@ class DesktopAnalysisResult(BaseModel):
     proposed_actions: List[str] = Field(
         default_factory=list,
         description="Advisory list of suggested actions for future Phase 5 approval.",
+    )
+    annotations: List[ScreenAnnotation] = Field(
+        default_factory=list,
+        description="Optional normalized 0..1000 screen annotations.",
     )
     confidence: float = Field(
         default=0.85,
@@ -639,5 +697,6 @@ __all__ = [
     "LLMResponse",
     "CaptureConfig",
     "ContextBuilderConfig",
+    "ScreenAnnotation",
     "DesktopAnalysisResult",
 ]

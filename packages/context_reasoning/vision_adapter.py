@@ -10,6 +10,7 @@ from __future__ import annotations
 import abc
 import base64
 import json
+import math
 import os
 import re
 import time
@@ -24,6 +25,7 @@ from packages.context_reasoning.llm_adapter import classify_query_complexity
 from packages.context_reasoning.models import (
     DesktopAnalysisResult,
     Observation,
+    ScreenAnnotation,
     ScreenContext,
     SourceReference,
     VisionRegion,
@@ -222,6 +224,11 @@ You are AcademiaAI (Emerald Vortex), a read-only Windows desktop assistant helpi
 3. Phase 4 is ADVISORY ONLY: NEVER claim that you clicked, typed, ran shell commands, edited files, or approved actions. Put only safe human-reviewable recommendations into `proposed_actions`.
 4. GROUNDEDNESS: Only state facts directly visible in the screenshot or supplied context. If the screenshot/context does not contain enough information to answer the question reliably, set `insufficient_evidence` to `true`, lower `confidence` (<= 0.35), explain what information is missing in `uncertainty_reason` and `explanation`, and do NOT guess.
 
+[RESPONSE & FORMATTING RULES]
+5. In `explanation`, reply directly to the user in first person (addressing the user as "you") with concrete visible screen details (open apps, window text, buttons, panels, errors). Never return empty placeholders.
+6. Describe UI element locations verbally (e.g., "in the top-right toolbar", "at the bottom terminal panel") rather than drawing screen overlays.
+7. Always keep `"annotations": []` (do NOT draw shapes, boxes, arrows, lines, or circles on screen).
+
 Return ONLY valid JSON matching these keys:
 {
   "application_identified": "string",
@@ -230,10 +237,43 @@ Return ONLY valid JSON matching these keys:
   "explanation": "string",
   "suggested_solution": "string or null",
   "proposed_actions": ["string"],
+  "annotations": [],
   "confidence": 0.0-1.0,
   "insufficient_evidence": false,
   "uncertainty_reason": "string or null"
 }"""
+
+_VALID_ANNOTATION_KINDS = {"circle", "box", "arrow", "line"}
+_ANNOTATION_KIND_ALIASES = {
+    "rect": "box",
+    "rectangle": "box",
+    "square": "box",
+    "highlight": "box",
+    "oval": "circle",
+    "ellipse": "circle",
+    "ring": "circle",
+    "pointer": "arrow",
+    "vector": "arrow",
+}
+_SAFE_COLOR_PATTERN = re.compile(r"^(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]{2,20})$")
+
+_OLLAMA_CPU_RETRY_MARKERS = (
+    "cuda",
+    "vram",
+    "out of memory",
+    "oom",
+    "cublas",
+    "ggml",
+    "vulkan",
+    "metal",
+    "rocm",
+    "not enough memory",
+    "requires more system memory",
+    "unable to allocate",
+    "runner process has terminated",
+    "exit status 2",
+    "gpu",
+)
 
 
 @dataclass
@@ -251,7 +291,7 @@ class VisionProviderConfig:
     gemini_vision_model: str = "gemini-2.5-flash"
     ollama_base_url: str = "http://localhost:11434"
     ollama_vision_model: str = ""
-    timeout_seconds: float = 20.0
+    timeout_seconds: float = 60.0
     fallback_on_error: bool = True
 
     @classmethod
@@ -287,9 +327,9 @@ class VisionProviderConfig:
         ).strip().rstrip("/")
         ollama_model = (os.getenv("OLLAMA_VISION_MODEL") or "").strip()
         try:
-            timeout_s = max(2.0, min(60.0, float(os.getenv("VISION_TIMEOUT_SECONDS", "20.0"))))
+            timeout_s = max(2.0, min(180.0, float(os.getenv("VISION_TIMEOUT_SECONDS", "60.0"))))
         except ValueError:
-            timeout_s = 20.0
+            timeout_s = 60.0
 
         return cls(
             provider=raw_provider,
@@ -338,6 +378,118 @@ def _extract_json_from_model_text(raw_text: str) -> Dict[str, Any]:
         except json.JSONDecodeError:
             pass
     raise ValueError("Vision provider returned non-JSON structured output.")
+
+
+def _clamp_coord(value: Any, default: Optional[float] = 0.0) -> Optional[float]:
+    """Convert coordinate to finite float clamped inside [0.0, 1000.0]."""
+    if value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(0.0, min(1000.0, num))
+
+
+def _sanitize_annotations(raw_annotations: Any) -> List[ScreenAnnotation]:
+    """Normalize raw annotation dicts/objects into bounded 0..1000 ScreenAnnotation entries."""
+    if not isinstance(raw_annotations, (list, tuple)):
+        return []
+
+    sanitized: List[ScreenAnnotation] = []
+    for item in raw_annotations[:10]:
+        if isinstance(item, ScreenAnnotation):
+            data = item.model_dump()
+        elif isinstance(item, dict):
+            data = item
+        else:
+            continue
+
+        raw_kind = str(data.get("kind") or "box").strip().lower()
+        kind = _ANNOTATION_KIND_ALIASES.get(raw_kind, raw_kind)
+        if kind not in _VALID_ANNOTATION_KINDS:
+            kind = "box"
+
+        x = _clamp_coord(data.get("x"), 0.0) or 0.0
+        y = _clamp_coord(data.get("y"), 0.0) or 0.0
+        width = _clamp_coord(data.get("width"), 0.0) or 0.0
+        height = _clamp_coord(data.get("height"), 0.0) or 0.0
+        from_x = _clamp_coord(data.get("from_x"), None)
+        from_y = _clamp_coord(data.get("from_y"), None)
+
+        raw_label = data.get("label")
+        label: Optional[str] = None
+        if raw_label is not None:
+            cleaned_label = redact_sensitive_text(str(raw_label)).strip()[:120]
+            if cleaned_label:
+                label = cleaned_label
+
+        raw_color = data.get("color")
+        color: Optional[str] = None
+        if raw_color is not None:
+            candidate_color = str(raw_color).strip()
+            if _SAFE_COLOR_PATTERN.match(candidate_color):
+                color = candidate_color
+
+        try:
+            sanitized.append(
+                ScreenAnnotation(
+                    kind=kind,  # type: ignore[arg-type]
+                    x=x,
+                    y=y,
+                    width=width,
+                    height=height,
+                    from_x=from_x,
+                    from_y=from_y,
+                    label=label,
+                    color=color,
+                )
+            )
+        except Exception:
+            continue
+
+    return sanitized
+
+
+def _ollama_http_error_detail(exc: Exception) -> str:
+    """Extract and redact concise error details from an Ollama HTTP or client exception."""
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        resp = exc.response
+        detail = ""
+        try:
+            payload = resp.json()
+            if isinstance(payload, dict):
+                detail = str(payload.get("error") or payload.get("message") or "").strip()
+        except Exception:
+            detail = ""
+        if not detail:
+            try:
+                detail = str(resp.text or "").strip()
+            except Exception:
+                detail = ""
+        if not detail:
+            detail = f"HTTP {resp.status_code}"
+        return redact_sensitive_text(detail)[:300]
+
+    msg = str(exc).strip() or type(exc).__name__
+    return redact_sensitive_text(msg)[:300]
+
+
+def _should_retry_ollama_on_cpu(exc_or_detail: Any) -> bool:
+    """Return True when an Ollama 5xx/runner error indicates GPU/VRAM allocation failure."""
+    if isinstance(exc_or_detail, str):
+        detail = exc_or_detail.lower()
+    elif isinstance(exc_or_detail, httpx.HTTPStatusError):
+        status = exc_or_detail.response.status_code if exc_or_detail.response is not None else 0
+        if status < 500:
+            return False
+        detail = _ollama_http_error_detail(exc_or_detail).lower()
+    else:
+        return False
+
+    return any(marker in detail for marker in _OLLAMA_CPU_RETRY_MARKERS)
 
 
 class BaseDesktopVisionProvider(abc.ABC):
@@ -566,6 +718,78 @@ class MockDesktopVisionProvider(BaseDesktopVisionProvider):
         )
 
 
+def _parsed_to_desktop_result(
+    *,
+    parsed: Dict[str, Any],
+    active_window: Optional[WindowContext],
+    provider: str,
+    model_name: str,
+    provider_used: str,
+    route_reason: str,
+    injection_detected: bool,
+    default_confidence: float = 0.85,
+) -> DesktopAnalysisResult:
+    """Normalize parsed JSON vision output into a redacted DesktopAnalysisResult."""
+    screen_understanding = redact_sensitive_text(str(parsed.get("screen_understanding") or "")).strip()
+    explanation = redact_sensitive_text(str(parsed.get("explanation") or "")).strip()
+    if not explanation and screen_understanding:
+        explanation = screen_understanding
+
+    raw_actions = parsed.get("proposed_actions")
+    proposed_actions: List[str] = []
+    if isinstance(raw_actions, (list, tuple)):
+        for action in raw_actions:
+            cleaned = redact_sensitive_text(str(action)).strip()
+            if cleaned:
+                proposed_actions.append(cleaned)
+            if len(proposed_actions) >= 5:
+                break
+
+    try:
+        conf_val = float(parsed.get("confidence", default_confidence))
+        if not math.isfinite(conf_val):
+            conf_val = default_confidence
+    except (TypeError, ValueError):
+        conf_val = default_confidence
+    confidence = max(0.0, min(1.0, conf_val))
+
+    return DesktopAnalysisResult(
+        application_identified=redact_sensitive_text(
+            str(
+                parsed.get("application_identified")
+                or (active_window.app_name if active_window else "Unknown Application")
+            )
+        ).strip()
+        or "Unknown Application",
+        screen_understanding=screen_understanding,
+        detected_issue=(
+            redact_sensitive_text(str(parsed["detected_issue"])).strip() or None
+            if parsed.get("detected_issue")
+            else None
+        ),
+        explanation=explanation,
+        suggested_solution=(
+            redact_sensitive_text(str(parsed["suggested_solution"])).strip() or None
+            if parsed.get("suggested_solution")
+            else None
+        ),
+        proposed_actions=proposed_actions,
+        annotations=_sanitize_annotations(parsed.get("annotations")),
+        confidence=confidence,
+        insufficient_evidence=bool(parsed.get("insufficient_evidence", False)),
+        uncertainty_reason=(
+            redact_sensitive_text(str(parsed["uncertainty_reason"])).strip() or None
+            if parsed.get("uncertainty_reason")
+            else None
+        ),
+        provider=provider,
+        model_name=model_name,
+        provider_used=provider_used,
+        route_reason=route_reason,
+        prompt_injection_detected=injection_detected,
+    )
+
+
 class OpenAICompatibleVisionProvider(BaseDesktopVisionProvider):
     """OpenAI-compatible Chat Completions multimodal vision provider (via env config)."""
 
@@ -681,49 +905,6 @@ class OpenAICompatibleVisionProvider(BaseDesktopVisionProvider):
             raise VisionProcessingError(f"OpenAI vision request failed: {type(exc).__name__}") from exc
 
 
-def _parsed_to_desktop_result(
-    *,
-    parsed: Dict[str, Any],
-    active_window: Optional[WindowContext],
-    provider: str,
-    model_name: str,
-    provider_used: str,
-    route_reason: str,
-    injection_detected: bool,
-    default_confidence: float = 0.85,
-) -> DesktopAnalysisResult:
-    """Normalize parsed JSON vision output into a redacted DesktopAnalysisResult."""
-    return DesktopAnalysisResult(
-        application_identified=str(
-            parsed.get("application_identified")
-            or (active_window.app_name if active_window else "Unknown Application")
-        ),
-        screen_understanding=redact_sensitive_text(str(parsed.get("screen_understanding") or "")),
-        detected_issue=(
-            redact_sensitive_text(str(parsed["detected_issue"]))
-            if parsed.get("detected_issue")
-            else None
-        ),
-        explanation=redact_sensitive_text(str(parsed.get("explanation") or "")),
-        suggested_solution=(
-            redact_sensitive_text(str(parsed["suggested_solution"]))
-            if parsed.get("suggested_solution")
-            else None
-        ),
-        proposed_actions=[str(a) for a in (parsed.get("proposed_actions") or [])][:5],
-        confidence=float(parsed.get("confidence", default_confidence)),
-        insufficient_evidence=bool(parsed.get("insufficient_evidence", False)),
-        uncertainty_reason=(
-            str(parsed["uncertainty_reason"]) if parsed.get("uncertainty_reason") else None
-        ),
-        provider=provider,
-        model_name=model_name,
-        provider_used=provider_used,
-        route_reason=route_reason,
-        prompt_injection_detected=injection_detected,
-    )
-
-
 class GeminiVisionProvider(BaseDesktopVisionProvider):
     """Google Gemini multimodal vision provider via generateContent REST API."""
 
@@ -769,6 +950,7 @@ class GeminiVisionProvider(BaseDesktopVisionProvider):
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {
                 "temperature": 0.1,
+                "maxOutputTokens": 2048,
                 "responseMimeType": "application/json",
             },
         }
@@ -844,6 +1026,12 @@ class OllamaVisionProvider(BaseDesktopVisionProvider):
         self.config = config
         self._fallback = MockDesktopVisionProvider()
 
+    def _post_chat(self, url: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        with httpx.Client(timeout=self.config.timeout_seconds) as client:
+            resp = client.post(url, json=body)
+            resp.raise_for_status()
+            return resp.json()
+
     def analyze(
         self,
         *,
@@ -866,11 +1054,12 @@ class OllamaVisionProvider(BaseDesktopVisionProvider):
         if screenshot_bytes:
             user_msg["images"] = [base64.b64encode(screenshot_bytes).decode("ascii")]
 
-        body = {
+        body: Dict[str, Any] = {
             "model": model_name,
             "stream": False,
             "format": "json",
-            "options": {"temperature": 0.1},
+            "keep_alive": "15m",
+            "options": {"temperature": 0.1, "num_predict": 512},
             "messages": [
                 {"role": "system", "content": _VISION_SYSTEM_PROMPT},
                 user_msg,
@@ -879,10 +1068,22 @@ class OllamaVisionProvider(BaseDesktopVisionProvider):
         url = f"{self.config.ollama_base_url}/api/chat"
 
         try:
-            with httpx.Client(timeout=self.config.timeout_seconds) as client:
-                resp = client.post(url, json=body)
-                resp.raise_for_status()
-                payload = resp.json()
+            try:
+                payload = self._post_chat(url, body)
+            except Exception as first_exc:
+                if _should_retry_ollama_on_cpu(first_exc):
+                    _vision_logger.warning(
+                        "Ollama vision GPU/memory failure (%s); retrying on CPU (num_gpu=0).",
+                        _ollama_http_error_detail(first_exc),
+                    )
+                    cpu_body = {
+                        **body,
+                        "options": {**body["options"], "num_gpu": 0},
+                    }
+                    payload = self._post_chat(url, cpu_body)
+                else:
+                    raise
+
             raw_content = payload.get("message", {}).get("content", "")
             parsed = _extract_json_from_model_text(raw_content)
             return _parsed_to_desktop_result(
@@ -896,7 +1097,8 @@ class OllamaVisionProvider(BaseDesktopVisionProvider):
                 default_confidence=0.82,
             )
         except Exception as exc:
-            _vision_logger.warning("Ollama vision call failed: %s", type(exc).__name__)
+            detail = _ollama_http_error_detail(exc)
+            _vision_logger.warning("Ollama vision call failed (%s): %s", type(exc).__name__, detail)
             if self.config.fallback_on_error:
                 fb = self._fallback.analyze(
                     user_question=user_question,

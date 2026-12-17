@@ -94,6 +94,39 @@ _COMPLEX_DEBUG_KEYWORDS = (
     "modulenotfounderror",
     "nullpointer",
     "segfault",
+    "write a story",
+    "write a poem",
+    "write an essay",
+    "short story",
+    "creative writing",
+    "long-form",
+    "long form",
+    "multi-line",
+    "multiline",
+    "multiple lines",
+    "several lines",
+    "blog post",
+    "cover letter",
+    "narrative",
+)
+
+_CREATIVE_GENERATION_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:write|compose|draft|create|generate|author|tell|craft|type)\b"
+        r"(?:\s+\w+){0,5}\s+"
+        r"\b(?:story|stories|poem|poems|haiku|sonnet|essay|essays|article|blog|letter|script|speech|narrative|lyrics|paragraph|paragraphs|report|summary)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:write|type|enter|insert|put|generate|draft|paste)\b.*"
+        r"\b(?:multi-?line|long[- ]form|multiple\s+lines|several\s+lines|"
+        r"into\s+(?:the\s+|an?\s+)?(?:editor|notepad|document|word|docs|buffer|file))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b\d+\s*[- ]?(?:words?|lines?|paragraphs?|pages?|stanzas?|chapters?)\b",
+        re.IGNORECASE,
+    ),
 )
 
 _WORKFLOW_PLANNING_PATTERNS: Tuple[re.Pattern[str], ...] = (
@@ -168,7 +201,7 @@ def classify_query_complexity(
 
     - ``normal``: short Q&A, greetings, simple lookups, quick file searches.
     - ``complex``: multi-step coding/debugging, deep error diagnosis with screen
-      context, or multi-tool workflow planning.
+      context, creative/long-form generation, or multi-tool workflow planning.
     """
     extracted_query = (query or "").strip()
     extracted_screen = ""
@@ -224,11 +257,16 @@ def classify_query_complexity(
     if _SIMPLE_FILE_SEARCH_PATTERN.match(extracted_query):
         return "normal", "quick_file_search"
 
-    # 4. Multi-step coding / debugging keywords -> complex
+    # 4. Multi-step coding / debugging / long-form keywords -> complex
     if any(kw in q_lower for kw in _COMPLEX_DEBUG_KEYWORDS):
         return "complex", "multi_step_coding_or_debugging"
 
-    # 5. Long / multi-clause analytical requests -> complex
+    # 5. Creative / long-form / multi-line editor generation requests -> complex
+    non_empty_lines = [ln for ln in extracted_query.splitlines() if ln.strip()]
+    if len(non_empty_lines) >= 2 or any(pat.search(extracted_query) for pat in _CREATIVE_GENERATION_PATTERNS):
+        return "complex", "creative_or_longform_generation"
+
+    # 6. Long / multi-clause analytical requests -> complex
     word_count = len(extracted_query.split())
     if word_count >= 28 or len(extracted_query) >= 180 or "```" in extracted_query:
         return "complex", "detailed_multi_clause_query"
@@ -574,7 +612,10 @@ class CloudLLMClient(BaseLLMClient):
                         "x-goog-api-key": self.gemini_api_key,
                         "Content-Type": "application/json",
                     }
-                    gen_cfg: Dict[str, Any] = {"temperature": self.temperature}
+                    gen_cfg: Dict[str, Any] = {
+                        "temperature": self.temperature,
+                        "maxOutputTokens": 2048,
+                    }
                     if use_json:
                         gen_cfg["responseMimeType"] = "application/json"
                     body: Dict[str, Any] = {
