@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { RecordingState } from '../types/speech';
+import { MicPermissionState, RecordingState } from '../types/speech';
 import { ActionPlan, ApprovalRequest } from '../types/workflow';
 import {
   ActionStepExecutionStatus,
@@ -8,7 +8,8 @@ import {
   ExternalWindowInfo,
   SequenceExecutionState,
 } from '../types/desktop';
-import { EmeraldVortexOrb, VortexOrbState } from './EmeraldVortexOrb';
+import { TTSProviderKind } from '../hooks/useSpeechOutput';
+import { PixelAssistantDock, PixelDockState } from './PixelAssistantDock';
 
 interface DocumentPictureInPictureApi {
   requestWindow: (options?: { width?: number; height?: number }) => Promise<Window>;
@@ -22,6 +23,7 @@ interface WindowWithDocPiP extends Window {
 export interface MiniHudOverlayProps {
   isOpen: boolean;
   recordingState: RecordingState;
+  micPermission?: MicPermissionState;
   micAmplitude?: number;
   liveText: string;
   latestConfidence?: number;
@@ -35,12 +37,14 @@ export interface MiniHudOverlayProps {
   hasRetryableCommand?: boolean;
   voiceReplyEnabled: boolean;
   isSpeaking?: boolean;
+  ttsProvider?: TTSProviderKind;
   isMockMode?: boolean;
   errorMessage?: string;
   isSubmittingCommand?: boolean;
   onToggleMic: () => void;
   onToggleVoiceReply: () => void;
   onStopSpeaking?: () => void;
+  onReadAloud?: () => void;
   onToggleScreenContext: () => void;
   onSubmitCommand: (text: string) => void;
   onRetryLastCommand?: () => void;
@@ -65,6 +69,7 @@ export interface MiniHudOverlayProps {
 export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
   isOpen,
   recordingState,
+  micPermission = 'prompt',
   micAmplitude = 0,
   liveText,
   latestConfidence,
@@ -78,12 +83,14 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
   hasRetryableCommand = false,
   voiceReplyEnabled,
   isSpeaking = false,
+  ttsProvider = 'idle',
   isMockMode = false,
   errorMessage = '',
   isSubmittingCommand = false,
   onToggleMic,
   onToggleVoiceReply,
   onStopSpeaking,
+  onReadAloud,
   onToggleScreenContext,
   onSubmitCommand,
   onRetryLastCommand,
@@ -104,7 +111,7 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
   onExpandToStudio,
   onCloseHud,
 }) => {
-  const [isOrbOnly, setIsOrbOnly] = useState(false);
+  const [isCollapsed, setIsCollapsed] = useState(false);
   const [promptInput, setPromptInput] = useState('');
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const dragStartRef = useRef<{
@@ -140,9 +147,15 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
     if (!isOpen) {
       closePipWindow();
       setDragOffset({ x: 0, y: 0 });
-      setIsOrbOnly(false);
+      setIsCollapsed(false);
     }
   }, [isOpen, closePipWindow]);
+
+  useEffect(() => {
+    if (isDesktopApp && isOpen && window.desktopAPI?.setMiniHudExpanded) {
+      void window.desktopAPI.setMiniHudExpanded(!isCollapsed).catch(() => {});
+    }
+  }, [isCollapsed, isDesktopApp, isOpen]);
 
   useEffect(() => {
     return () => {
@@ -207,7 +220,7 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
   }, [closePipWindow]);
 
   const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button')) return;
+    if ((e.target as HTMLElement).closest('button, input, form, select, a')) return;
     const initScreenX = Number.isFinite(e.screenX) ? e.screenX : e.clientX;
     const initScreenY = Number.isFinite(e.screenY) ? e.screenY : e.clientY;
     dragStartRef.current = {
@@ -247,9 +260,17 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
       }
       const dx = moveEvt.clientX - dragStartRef.current.mouseX;
       const dy = moveEvt.clientY - dragStartRef.current.mouseY;
+      const maxDx =
+        typeof window !== 'undefined' && window.innerWidth > 0
+          ? Math.max(160, Math.round(window.innerWidth / 2 - 80))
+          : 480;
+      const maxDy =
+        typeof window !== 'undefined' && window.innerHeight > 0
+          ? Math.max(120, window.innerHeight - 100)
+          : 600;
       setDragOffset({
-        x: Math.max(-600, Math.min(40, dragStartRef.current.origX + dx)),
-        y: Math.max(-500, Math.min(40, dragStartRef.current.origY + dy)),
+        x: Math.max(-maxDx, Math.min(maxDx, dragStartRef.current.origX + dx)),
+        y: Math.max(0, Math.min(maxDy, dragStartRef.current.origY + dy)),
       });
     };
 
@@ -281,17 +302,19 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
     activePlan?.status === 'EXECUTING';
   const hasActiveApproval = Boolean(pendingApproval && pendingApproval.status === 'PENDING');
 
-  let orbState: VortexOrbState = 'idle';
+  let dockState: PixelDockState = 'idle';
   if (errorMessage || desktopActionState === 'emergency_stopped' || desktopActionState === 'halted_window_changed') {
-    orbState = 'error';
+    dockState = 'error';
   } else if (hasActiveApproval || hasActiveDesktopApproval || activePlan?.status === 'AWAITING_APPROVAL') {
-    orbState = 'awaiting_approval';
+    dockState = 'awaiting_approval';
   } else if (isPaused) {
-    orbState = 'paused';
+    dockState = 'paused';
   } else if (isPlanning) {
-    orbState = 'planning';
+    dockState = 'planning';
+  } else if (isSpeaking) {
+    dockState = 'speaking';
   } else if (isCapturing) {
-    orbState = 'recording';
+    dockState = 'recording';
   }
 
   let statusHeadline = 'Standby';
@@ -307,6 +330,8 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
     statusHeadline = isScreenContextEnabled
       ? 'Planning · Reading screen...'
       : 'Planning workflow...';
+  } else if (isSpeaking) {
+    statusHeadline = 'Speaking...';
   } else if (isCapturing) {
     statusHeadline = isScreenContextEnabled
       ? 'Listening · Reading screen...'
@@ -326,104 +351,67 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
     setPromptInput('');
   };
 
-  const handleVoiceOrBargeClick = () => {
-    if (isSpeaking && onStopSpeaking) {
-      onStopSpeaking();
+  const handleResetDockPosition = () => {
+    if (isDesktopApp && window.desktopAPI?.resetDockPosition) {
+      void window.desktopAPI.resetDockPosition().catch(() => {});
     } else {
-      onToggleVoiceReply();
+      setDragOffset({ x: 0, y: 0 });
     }
   };
 
+  const hasReadableContent = Boolean(assistantReply?.trim() || liveText?.trim());
+
   const hudMarkup = (
     <aside
-      className={`mini-hud-floating-dock ${isOrbOnly ? 'is-orb-only' : ''} ${
+      className={`mini-hud-floating-dock is-top-center ${isCollapsed ? 'is-collapsed' : ''} ${
         pipContainer ? 'is-pip-hosted' : ''
       } ${isDesktopApp ? 'is-desktop-window' : ''}`}
       aria-label="Emerald Vortex Mini-HUD"
       style={
         pipContainer || isDesktopApp
           ? undefined
-          : { transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)` }
+          : { transform: `translate3d(calc(-50% + ${dragOffset.x}px), ${dragOffset.y}px, 0)` }
       }
     >
-      {!isOrbOnly && (
+      {/* Top-Center Collapsible Black Pixel Assistant Dock */}
+      <PixelAssistantDock
+        dockState={dockState}
+        statusHeadline={statusHeadline}
+        recordingState={recordingState}
+        micPermission={micPermission}
+        micAmplitude={micAmplitude}
+        voiceReplyEnabled={voiceReplyEnabled}
+        isSpeaking={isSpeaking}
+        ttsProvider={ttsProvider}
+        isScreenContextEnabled={isScreenContextEnabled}
+        activeAppName={activeAppName}
+        hasReadableContent={hasReadableContent}
+        isCollapsed={isCollapsed}
+        isMockMode={isMockMode}
+        supportsDocPiP={supportsDocPiP}
+        isPipHosted={Boolean(pipContainer)}
+        onToggleMic={onToggleMic}
+        onToggleVoiceReply={onToggleVoiceReply}
+        onStopSpeaking={onStopSpeaking}
+        onToggleScreenContext={onToggleScreenContext}
+        onReadAloud={onReadAloud}
+        onToggleCollapse={() => setIsCollapsed((prev) => !prev)}
+        onTogglePip={handleToggleDesktopPopout}
+        onExpandToStudio={onExpandToStudio}
+        onCloseHud={onCloseHud}
+        onDragStart={handleHeaderPointerDown}
+        onResetPosition={handleResetDockPosition}
+      />
+
+      {/* Collapsible Glassmorphic Mini-HUD Transcript & Action Drawer */}
+      {!isCollapsed && (
         <div
-          className={`mini-hud-pill ${hasActiveApproval ? 'is-awaiting-approval' : ''} ${
+          className={`mini-hud-pill mini-hud-drawer ${hasActiveApproval ? 'is-awaiting-approval' : ''} ${
             errorMessage ? 'is-error' : ''
           }`}
           role="region"
           aria-label="Mini-HUD live transcript bubble"
         >
-          {/* Header Bar */}
-          <div
-            className="mini-hud-pill-header"
-            onPointerDown={handleHeaderPointerDown}
-            title="Drag Mini-HUD"
-          >
-            <div className="mini-hud-status-group">
-              <div
-                className={`mini-hud-equalizer ${isCapturing ? 'is-active' : ''}`}
-                aria-hidden="true"
-              >
-                <span className="eq-bar" />
-                <span className="eq-bar" />
-                <span className="eq-bar" />
-                <span className="eq-bar" />
-              </div>
-              <div className="mini-hud-titles">
-                <div className="mini-hud-title-row">
-                  <span className="mini-hud-status-text">{statusHeadline}</span>
-                  {isMockMode && (
-                    <span className="mini-hud-demo-tag" aria-label="Mock demo mode active">
-                      DEMO
-                    </span>
-                  )}
-                </div>
-                <span className="mini-hud-subtitle">AcademiaAI // Emerald Vortex Mini-HUD</span>
-              </div>
-            </div>
-
-            <div className="mini-hud-window-controls">
-              {supportsDocPiP && (
-                <button
-                  type="button"
-                  className={`mini-hud-ctrl-btn ${pipContainer ? 'is-active' : ''}`}
-                  onClick={handleToggleDesktopPopout}
-                  aria-label={pipContainer ? 'Dock Mini-HUD back in window' : 'Pop out floating desktop window'}
-                  title={pipContainer ? 'Dock back in tab' : 'Float always-on-top over desktop'}
-                >
-                  <span aria-hidden="true">⧉</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="mini-hud-ctrl-btn"
-                onClick={() => setIsOrbOnly(true)}
-                aria-label="Minimize to orb only"
-                title="Collapse to orb only"
-              >
-                <span aria-hidden="true">—</span>
-              </button>
-              <button
-                type="button"
-                className="mini-hud-ctrl-btn"
-                onClick={onExpandToStudio}
-                aria-label="Expand to Full Studio"
-                title="Expand to full Console Studio"
-              >
-                <span aria-hidden="true">□</span>
-              </button>
-              <button
-                type="button"
-                className="mini-hud-ctrl-btn ctrl-close"
-                onClick={onCloseHud}
-                aria-label="Close Mini-HUD"
-                title="Return to Studio and close Mini-HUD"
-              >
-                <span aria-hidden="true">×</span>
-              </button>
-            </div>
-          </div>
 
           {/* Desktop Context Status Strip (Strict Privacy Indicator) */}
           <div className="mini-hud-context-strip" role="status" aria-label="Screen context privacy indicator">
@@ -724,11 +712,6 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
                   <stop offset="68%" stopColor="currentColor" stopOpacity="0.95" />
                   <stop offset="100%" stopColor="#2dd4bf" stopOpacity="0.45" />
                 </linearGradient>
-                <linearGradient id="mini-tail-grad" x1="0%" y1="50%" x2="100%" y2="50%">
-                  <stop offset="0%" stopColor="currentColor" stopOpacity="0.35" />
-                  <stop offset="65%" stopColor="#34d399" stopOpacity="0.88" />
-                  <stop offset="100%" stopColor="#a7f3d0" stopOpacity="1" />
-                </linearGradient>
               </defs>
               <path
                 className="ribbon-wave-aura"
@@ -764,57 +747,8 @@ export const MiniHudOverlay: React.FC<MiniHudOverlayProps> = ({
               />
             </svg>
           </div>
-
-          {/* Curved Glowing Emerald Liquid Energy Tail linking Pill to Orb */}
-          <svg
-            className="mini-hud-liquid-tail"
-            viewBox="0 0 44 36"
-            aria-hidden="true"
-          >
-            <path
-              className="mini-hud-tail-glow"
-              d="M0 24 C 16 24, 26 20, 41 13 C 30 23, 18 30, 0 32 Z"
-              fill="url(#mini-tail-grad)"
-            />
-            <circle className="mini-hud-tail-spark" cx="40" cy="14" r="3.2" fill="#a7f3d0" />
-          </svg>
         </div>
       )}
-
-      {/* Floating Emerald Vortex Orb + 3 Orbital Satellite Controls */}
-      <div
-        className="mini-hud-orb-anchor"
-        onPointerDown={(e) => {
-          const target = e.target as HTMLElement;
-          if (!target.closest('button')) {
-            handleHeaderPointerDown(e);
-          }
-        }}
-      >
-        <EmeraldVortexOrb
-          state={orbState}
-          size="sm"
-          amplitude={micAmplitude}
-          interactive={isOrbOnly}
-          onCoreClick={isOrbOnly ? () => setIsOrbOnly(false) : undefined}
-          coreAriaLabel={isOrbOnly ? 'Open Mini-HUD transcript bubble' : 'Emerald Vortex Orb'}
-          showSatellites={true}
-          micActive={isCapturing}
-          micLabel={
-            isCapturing
-              ? 'Stop or pause Mini-HUD microphone'
-              : isPaused
-                ? 'Resume Mini-HUD microphone'
-                : 'Start Mini-HUD microphone'
-          }
-          onToggleMic={onToggleMic}
-          voiceReplyEnabled={voiceReplyEnabled}
-          isSpeaking={isSpeaking}
-          onToggleVoiceReply={handleVoiceOrBargeClick}
-          isScreenContextEnabled={isScreenContextEnabled}
-          onToggleScreenContext={onToggleScreenContext}
-        />
-      </div>
     </aside>
   );
 

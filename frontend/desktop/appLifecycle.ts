@@ -175,12 +175,13 @@ export interface TrayMenuHandlers {
   onHide: () => void;
   onExpandStudio: () => void;
   onReturnMiniHud: () => void;
+  onResetDockPosition?: () => void;
   onToggleStartup: (enabled: boolean) => void;
   onExit: () => void;
 }
 
 export function buildTrayMenuTemplate(handlers: TrayMenuHandlers): MenuItemConstructorOptions[] {
-  return [
+  const items: MenuItemConstructorOptions[] = [
     {
       label: 'Show Emerald Vortex',
       click: () => handlers.onShow(),
@@ -198,6 +199,16 @@ export function buildTrayMenuTemplate(handlers: TrayMenuHandlers): MenuItemConst
       label: 'Return to Mini-HUD',
       click: () => handlers.onReturnMiniHud(),
     },
+  ];
+
+  if (handlers.onResetDockPosition) {
+    items.push({
+      label: 'Reset Dock Position',
+      click: () => handlers.onResetDockPosition?.(),
+    });
+  }
+
+  items.push(
     { type: 'separator' },
     {
       label: handlers.startupLabel || 'Launch at Windows Startup',
@@ -209,8 +220,10 @@ export function buildTrayMenuTemplate(handlers: TrayMenuHandlers): MenuItemConst
     {
       label: 'Exit Application',
       click: () => handlers.onExit(),
-    },
-  ];
+    }
+  );
+
+  return items;
 }
 
 export interface LifecycleWindowHandle {

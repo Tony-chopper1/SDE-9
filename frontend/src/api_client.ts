@@ -184,6 +184,19 @@ export interface EventEnvelope<T = Record<string, unknown>> {
  */
 export type EventStreamStatus = 'Connecting' | 'Connected' | 'Disconnected' | 'Error';
 
+export interface TTSSynthesizeRequest {
+  text: string;
+  voice?: string;
+  speed?: number;
+  signal?: AbortSignal;
+}
+
+export interface TTSSynthesizeResult {
+  audioBlob: Blob;
+  provider: string;
+  voice: string;
+}
+
 export interface EventStreamSubscriptionOptions {
   onEvent?: (event: EventEnvelope) => void;
   onStatusChange?: (status: EventStreamStatus) => void;
@@ -489,6 +502,37 @@ export class TypedVoicebotClient {
       throw new Error(await this.buildHttpErrorMessage(res, 'Pipeline processing failed'));
     }
     return (await res.json()) as StandardResponse<PipelineProcessResponseData>;
+  }
+
+  public async synthesizeSpeech(
+    payload: TTSSynthesizeRequest
+  ): Promise<TTSSynthesizeResult> {
+    const body: { text: string; voice?: string; speed?: number } = {
+      text: payload.text,
+    };
+    if (payload.voice) {
+      body.voice = payload.voice;
+    }
+    if (typeof payload.speed === 'number' && Number.isFinite(payload.speed)) {
+      body.speed = payload.speed;
+    }
+
+    const res = await fetch(`${this.baseUrl}/tts/synthesize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: payload.signal,
+    });
+    if (!res.ok) {
+      throw new Error(await this.buildHttpErrorMessage(res, 'Speech synthesis failed'));
+    }
+    if (typeof res.blob !== 'function') {
+      throw new Error('Speech synthesis failed: audio blob unavailable');
+    }
+    const audioBlob = await res.blob();
+    const provider = res.headers?.get?.('X-TTS-Provider') || 'unknown';
+    const voice = res.headers?.get?.('X-TTS-Voice') || payload.voice || 'default';
+    return { audioBlob, provider, voice };
   }
 
   public getEventStreamUrl(sessionId: string): string {

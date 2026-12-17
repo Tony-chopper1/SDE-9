@@ -34,9 +34,10 @@ describe('MiniHudOverlay Component', () => {
     expect(screen.queryByRole('complementary', { name: 'Emerald Vortex Mini-HUD' })).toBeNull();
   });
 
-  it('renders speech-bubble pill, live transcript, confidence badge, and 3 orbital satellites', () => {
+  it('renders top-center Pixel Assistant Dock, speech-bubble drawer, live transcript, confidence badge, and 3 quick controls', () => {
     render(<MiniHudOverlay {...baseProps} recordingState="recording" />);
 
+    expect(screen.getByRole('toolbar', { name: 'Pixel Assistant Dock' })).toBeTruthy();
     expect(screen.getByText('Listening...')).toBeTruthy();
     expect(screen.getByText('AcademiaAI // Emerald Vortex Mini-HUD')).toBeTruthy();
     expect(screen.getByText('Check dict.get on line 42 — KeyError fixed?')).toBeTruthy();
@@ -44,7 +45,7 @@ describe('MiniHudOverlay Component', () => {
 
     expect(screen.getByRole('button', { name: /microphone/i })).toBeTruthy();
     expect(screen.getByRole('button', { name: /spoken voice replies/i })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /Toggle Mini-HUD Screen Context \(currently OFF, Alt\+C\)/i })).toBeTruthy();
+    expect(screen.getByRole('switch', { name: /Toggle Mini-HUD Screen Context \(currently OFF, Alt\+C\)/i })).toBeTruthy();
   });
 
   it('never shows "reading screen" when Screen Context is OFF, and shows it only when ON', () => {
@@ -62,16 +63,17 @@ describe('MiniHudOverlay Component', () => {
     expect(screen.getByText('Listening · Reading screen...')).toBeTruthy();
   });
 
-  it('collapses to orb-only mode and reopens pill when orb core is clicked', () => {
+  it('collapses to compact dock-only mode and reopens drawer when expand button is clicked', () => {
     render(<MiniHudOverlay {...baseProps} />);
 
     const collapseBtn = screen.getByRole('button', { name: 'Minimize to orb only' });
     fireEvent.click(collapseBtn);
 
     expect(screen.queryByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeNull();
+    expect(screen.getByRole('toolbar', { name: 'Pixel Assistant Dock' })).toBeTruthy();
 
-    const orbCoreBtn = screen.getByRole('button', { name: 'Open Mini-HUD transcript bubble' });
-    fireEvent.click(orbCoreBtn);
+    const expandDrawerBtn = screen.getByRole('button', { name: 'Open Mini-HUD transcript bubble' });
+    fireEvent.click(expandDrawerBtn);
 
     expect(screen.getByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeTruthy();
   });
@@ -196,27 +198,27 @@ describe('MiniHudOverlay Component', () => {
     delete (window as unknown as { documentPictureInPicture?: unknown }).documentPictureInPicture;
   });
 
-  it('renders Phase 3 holographic vortex spiral layers, particles, and live waveform ribbon', () => {
+  it('renders top-center Pixel Assistant Dock beacon, glassmorphic drawer, and live waveform ribbon', () => {
     const { container } = render(
       <MiniHudOverlay {...baseProps} recordingState="recording" micAmplitude={0.75} />
     );
 
-    expect(container.querySelector('.vortex-energy-halo-ring')).toBeTruthy();
-    expect(container.querySelector('.vortex-spiral-outer')).toBeTruthy();
-    expect(container.querySelector('.vortex-spiral-inner')).toBeTruthy();
-    expect(container.querySelectorAll('.vortex-particle')).toHaveLength(10);
+    expect(container.querySelector('.mini-hud-floating-dock.is-top-center')).toBeTruthy();
+    expect(container.querySelector('.pixel-assistant-dock.dock-state-recording')).toBeTruthy();
+    expect(container.querySelector('.pixel-dock-beacon.state-recording')).toBeTruthy();
     expect(container.querySelector('.mini-hud-ribbon-wrap.is-live-wave')).toBeTruthy();
-    expect(container.querySelector('.mini-hud-liquid-tail')).toBeTruthy();
   });
 
-  it('allows repositioning via orb anchor in Electron desktop mode without blocking satellite buttons', () => {
+  it('allows repositioning via Pixel Assistant Dock in Electron desktop mode without blocking quick buttons and syncs collapse height', () => {
     const moveWindowBy = vi.fn().mockResolvedValue(undefined);
+    const setMiniHudExpanded = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(window, 'desktopAPI', {
       configurable: true,
       value: {
         isDesktop: true,
         getWindowState: vi.fn(),
         setWindowMode: vi.fn(),
+        setMiniHudExpanded,
         minimizeWindow: vi.fn(),
         closeWindow: vi.fn(),
         moveWindowBy,
@@ -226,10 +228,12 @@ describe('MiniHudOverlay Component', () => {
     });
 
     const { container } = render(<MiniHudOverlay {...baseProps} />);
-    const orbAnchor = container.querySelector('.mini-hud-orb-anchor')!;
+    expect(setMiniHudExpanded).toHaveBeenCalledWith(true);
+
+    const dockEl = container.querySelector('.pixel-assistant-dock')!;
 
     fireEvent(
-      orbAnchor,
+      dockEl,
       new MouseEvent('pointerdown', {
         bubbles: true,
         screenX: 100,
@@ -252,7 +256,7 @@ describe('MiniHudOverlay Component', () => {
 
     expect(moveWindowBy).toHaveBeenCalledWith(12, 5);
 
-    const micBtn = container.querySelector('.vortex-satellite.sat-top')!;
+    const micBtn = container.querySelector('.pixel-dock-btn.dock-mic')!;
     fireEvent(
       micBtn,
       new MouseEvent('pointerdown', {
@@ -276,7 +280,37 @@ describe('MiniHudOverlay Component', () => {
     fireEvent.pointerUp(window);
 
     expect(moveWindowBy).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Minimize to orb only' }));
+    expect(setMiniHudExpanded).toHaveBeenCalledWith(false);
+
     delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+  });
+
+  it('supports top-center symmetric horizontal and downward dragging in browser mode', () => {
+    const { container } = render(<MiniHudOverlay {...baseProps} />);
+    const dockEl = container.querySelector('.pixel-assistant-dock')!;
+    const floatingAside = container.querySelector('.mini-hud-floating-dock.is-top-center') as HTMLElement;
+
+    fireEvent(
+      dockEl,
+      new MouseEvent('pointerdown', {
+        bubbles: true,
+        clientX: 200,
+        clientY: 20,
+      })
+    );
+    fireEvent(
+      window,
+      new MouseEvent('pointermove', {
+        bubbles: true,
+        clientX: 280,
+        clientY: 65,
+      })
+    );
+    fireEvent.pointerUp(window);
+
+    expect(floatingAside.style.transform).toContain('translate3d(calc(-50% + 80px), 45px, 0)');
   });
 
   it('displays Screen Context ACTIVE indicator with active app, immediate disable, thinking state, issue/fix, Retry, and Clear', () => {

@@ -39,6 +39,7 @@ import {
   WorkflowAuditSummary,
 } from './types/workflow';
 import { useVoiceRecorder } from './hooks/useVoiceRecorder';
+import { useSpeechOutput } from './hooks/useSpeechOutput';
 import { EngineStatusData } from './components/EngineStatusPanel';
 
 const STORAGE_KEY = 'academia-voice-history';
@@ -116,7 +117,6 @@ export const AppContent: React.FC = () => {
   const [isSubmittingCommand, setIsSubmittingCommand] = useState<boolean>(false);
   const [voiceReplyEnabled, setVoiceReplyEnabled] = useState<boolean>(false);
   const [startupEnabled, setStartupEnabled] = useState<boolean>(false);
-  const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const [auditSummary, setAuditSummary] = useState<WorkflowAuditSummary | null>(null);
   const [isAuditLoading, setIsAuditLoading] = useState<boolean>(false);
 
@@ -554,42 +554,18 @@ export const AppContent: React.FC = () => {
     segmentsLengthRef.current = segments.length;
   }, [segments.length]);
 
-  // Stop speechSynthesis immediately (Barge-In)
-  const stopSpeaking = useCallback(() => {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore speechSynthesis cancel failures
-      }
-    }
-    setIsSpeaking(false);
-  }, []);
+  const {
+    isSpeaking,
+    ttsProvider,
+    speakText,
+    stopSpeaking,
+  } = useSpeechOutput({ voiceReplyEnabled });
 
   const speakAssistantReply = useCallback(
     (text: string) => {
-      if (!voiceReplyEnabled || !text.trim()) return;
-      if (
-        typeof window === 'undefined' ||
-        !('speechSynthesis' in window) ||
-        !window.speechSynthesis ||
-        typeof SpeechSynthesisUtterance === 'undefined'
-      ) {
-        return;
-      }
-      try {
-        window.speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.onstart = () => setIsSpeaking(true);
-        utterance.onend = () => setIsSpeaking(false);
-        utterance.onerror = () => setIsSpeaking(false);
-        setIsSpeaking(true);
-        window.speechSynthesis.speak(utterance);
-      } catch {
-        setIsSpeaking(false);
-      }
+      void speakText(text);
     },
-    [voiceReplyEnabled]
+    [speakText]
   );
 
   // Stop speaking automatically if user starts capturing voice (automatic barge-in)
@@ -1819,6 +1795,7 @@ export const AppContent: React.FC = () => {
         <MiniHudOverlay
           isOpen={true}
           recordingState={recordingState}
+          micPermission={micPermission}
           micAmplitude={micAmplitude}
           liveText={liveTranscript || latestVisibleSegment?.text || ''}
           latestConfidence={latestVisibleSegment?.confidence}
@@ -1838,12 +1815,19 @@ export const AppContent: React.FC = () => {
           hasRetryableCommand={Boolean(lastCommandText.trim())}
           voiceReplyEnabled={voiceReplyEnabled}
           isSpeaking={isSpeaking}
+          ttsProvider={ttsProvider}
           isMockMode={isMockMode}
           errorMessage={errorMessage}
           isSubmittingCommand={isSubmittingCommand}
           onToggleMic={handleMiniHudMicToggle}
           onToggleVoiceReply={() => setVoiceReplyEnabled((prev) => !prev)}
           onStopSpeaking={stopSpeaking}
+          onReadAloud={() => {
+            const textToRead = assistantReply || liveTranscript || latestVisibleSegment?.text || '';
+            if (textToRead.trim()) {
+              void speakText(textToRead, { force: true });
+            }
+          }}
           onToggleScreenContext={() => setIsScreenContextEnabled((prev) => !prev)}
           onSubmitCommand={(text) => {
             void handleSubmitCommand(text);
@@ -1976,6 +1960,7 @@ export const AppContent: React.FC = () => {
             assistantReply={assistantReply}
             voiceReplyEnabled={voiceReplyEnabled}
             isSpeaking={isSpeaking}
+            ttsProvider={ttsProvider}
             onToggleVoiceReply={() => setVoiceReplyEnabled((prev) => !prev)}
             onStopSpeaking={stopSpeaking}
           />
