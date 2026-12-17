@@ -289,9 +289,9 @@ export const PixelAssistantDock: React.FC<PixelAssistantDockProps> = ({
           type="button"
           className="mini-hud-ctrl-btn"
           onClick={onToggleCollapse}
-          aria-label={isCollapsed ? 'Expand Mini-HUD transcript bubble' : 'Collapse to dock only'}
+          aria-label={isCollapsed ? 'Open Mini-HUD transcript bubble' : 'Minimize to orb only'}
           aria-expanded={!isCollapsed}
-          title={isCollapsed ? 'Expand Mini-HUD drawer' : 'Collapse to compact Pixel Dock'}
+          title={isCollapsed ? 'Open Mini-HUD transcript bubble' : 'Collapse to compact Pixel Dock'}
         >
           <span aria-hidden="true">{isCollapsed ? '▾' : '▴'}</span>
         </button>

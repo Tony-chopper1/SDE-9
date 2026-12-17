@@ -66,13 +66,13 @@ describe('MiniHudOverlay Component', () => {
   it('collapses to compact dock-only mode and reopens drawer when expand button is clicked', () => {
     render(<MiniHudOverlay {...baseProps} />);
 
-    const collapseBtn = screen.getByRole('button', { name: 'Collapse to dock only' });
+    const collapseBtn = screen.getByRole('button', { name: 'Minimize to orb only' });
     fireEvent.click(collapseBtn);
 
     expect(screen.queryByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeNull();
     expect(screen.getByRole('toolbar', { name: 'Pixel Assistant Dock' })).toBeTruthy();
 
-    const expandDrawerBtn = screen.getByRole('button', { name: 'Expand Mini-HUD transcript bubble' });
+    const expandDrawerBtn = screen.getByRole('button', { name: 'Open Mini-HUD transcript bubble' });
     fireEvent.click(expandDrawerBtn);
 
     expect(screen.getByRole('region', { name: 'Mini-HUD live transcript bubble' })).toBeTruthy();
@@ -281,7 +281,7 @@ describe('MiniHudOverlay Component', () => {
 
     expect(moveWindowBy).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse to dock only' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Minimize to orb only' }));
     expect(setMiniHudExpanded).toHaveBeenCalledWith(false);
 
     delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;

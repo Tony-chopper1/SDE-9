@@ -75,7 +75,7 @@ describe('PixelAssistantDock Component', () => {
     fireEvent.click(screen.getByRole('switch'));
     expect(onToggleScreenContext).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse to dock only' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Minimize to orb only' }));
     expect(onToggleCollapse).toHaveBeenCalledTimes(1);
 
     rerender(
